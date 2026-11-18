@@ -1,235 +1,438 @@
-# CourseStudio 系统学习路线
+# CourseStudio 项目学习规划
 
-> 目标：从“能运行和修改界面”走到能独立解释项目的控制流、数据流、线程与资源生命周期，并能在验证后安全修改一条完整业务链。
->
-> 组织方式参考 [IOCP 项目的学习路线](https://github.com/slimesq/IOCP/blob/main/docs/IOCP学习路线.md)：每阶段都有目标、源码入口、动手验证和完成标准。以下内容根据 CourseStudio 当前源码编写，后续代码变化时应重新核对。
+> 目标：在完成 ENET 和 ECloudAssistant 的学习后，能独立解释 CourseStudio 的主链，亲手修正录制中的音频来源标识，并用改动前后的证据讲清自己的工作。
 
-## 1. 最终要掌握什么
+## 1. 主线学习目标
 
-完成后，应能不看提示讲清楚：
+完成本规划后，应能够独立做到：
 
-1. 程序如何从 `main()` 进入登录、工作台、场景编辑和直播页面；Qt 信号与槽在哪里连接。
-2. 一个场景、一个图层、一个资源分别由谁创建、持有、保存、加载和销毁；本地数据与云端数据如何交汇。
-3. 摄像头、窗口/屏幕、图片和视频如何成为可供 D3D11 合成的纹理。
-4. 一帧画面如何从资源经过 `SceneCompositor` 到达预览，再以 YUV/NV12 数据进入录制器。
-5. 麦克风和系统声音如何采集、混合、编码，与视频时间戳如何对齐。
-6. 点击开播、录制、下播时，UI、配置、HTTP、FFmpeg 和上传分别执行哪些步骤；失败时如何回退。
-7. 各条线程、Qt 对象、`shared_ptr`、COM 对象和 FFmpeg 对象的所有权及停止顺序。
-8. 在修改一项功能前，能指出受影响的文件、验证路径和可能的回归风险。
+1. 从登录请求追到工作台和场景页，区分本地会话、界面切换与服务端认证。
+2. 用同一场景的一次编辑和一次重新加载，说明素材、源与图层的关系，分清布局写到了哪里、恢复时实际读了什么。
+3. 从源纹理追到 D3D11 合成画面，指出 Qt 预览与 NV12 录制输入从哪里分开、谁持有纹理、两条路径各在哪里回读。能为每条路径各举一个观测点。
+4. 说明窗口和摄像头如何提供动态帧，追踪主程序的 OpenCV 特效路径，再用独立 CUDA 实验说明一个像素怎样由 GPU 线程处理。
+5. 从一段 PCM 和一帧视频追到录制文件与推流目标，区分音画同步、发送积压和房间业务状态。
+6. 对一次切场景和一次停止会话，解释旧帧、线程、队列与回调如何结束；把实测结果与源码推演分开记录。
+7. 不看讲义讲清项目解决的问题；以一次实际的录制链改动为例，说明问题、改动边界和回归结果。
 
-“理解”以**能解释、能用断点证明、能完成小修改并验证**为准，不以读完全部文件为准。
+## 2. 项目边界与总体导航
 
-## 2. 项目地图与学习边界
+### 2.1 工程地图
 
-| 位置 | 当前职责 | 建议何时读 |
-| --- | --- | --- |
-| [`main.cpp`](../main.cpp)、[`UI/Pattern/`](../UI/Pattern/) | 应用入口、工作台与页面路由 | 阶段一、二 |
-| [`UI/Login/`](../UI/Login/)、[`Net/Http/`](../Net/Http/) | 登录、用户状态、HTTP 请求、资源与直播接口 | 阶段二、九 |
-| [`Model/`](../Model/)、[`UI/Screen/`](../UI/Screen/) | 场景、资源、图层与编辑界面 | 阶段三、五 |
-| [`Core/`](../Core/) | 采集、D3D11 纹理、合成、音频及虚拟摄像头接口 | 阶段四、五、七 |
-| [`VFX/`](../VFX/) | 摄像头特效、人脸检测与效果配置 | 阶段六 |
-| [`Record/`](../Record/)、[`UI/Live/`](../UI/Live/) | 编码、封装、推送、直播控制与辅助数据 | 阶段八、九 |
-| [`Cuda/`](../Cuda/) | CUDA/D3D11 实验代码；有独立索引目标，未并入主程序 | 主链完成后 |
-| [`CMakeLists.txt`](../CMakeLists.txt)、[`CMakePresets.json`](../CMakePresets.json) | 构建入口和公共预设 | 阶段零 |
-
-先记住两条主线，再逐层展开：
-
-```text
-控制流：
-main → LoginWidget → WorkSpaceWindow → WorkSpaceBusinessController
-     → ScreenWindow（场景编辑 / 直播）→ SceneViewController / LiveController
-
-画面流：
-SceneManager / Scene / SceneItem → ISource / IVideoSource → 采集或文件源
-     → SceneCompositor → frameReady → CanvasView（预览）
-                       └→ yuvFrameReady → LiveController
-                                          → RecordController → FFmpegRecorder
-                                          → 文件或推流目标
-```
-
-这张图是阅读索引，不代表每个模式都会执行全部分支。例如编辑模式侧重预览；直播模式还会处理编码和网络。每条箭头都应在源码和调试器里再验证。
-
-## 3. 学习方法与记录格式
-
-每个阶段使用同一个闭环：**读接口 → 画调用链 → 跑一个最小场景 → 下断点 → 故意触发一个失败分支 → 用自己的话复述**。先理解正常路径，再看异常与关闭路径。
-
-每次追踪函数，至少记录：
-
-```text
-用户动作 / 触发事件：
-入口函数与文件：
-调用者与下一步：
-执行线程：
-输入和输出的数据类型：
-谁创建对象、谁负责释放：
-是否跨线程或异步：
-成功条件：
-失败与取消路径：
-我实际看到的断点/日志证据：
-仍不确定的问题：
-```
-
-每阶段保留三项产物：一张调用时序图、一张对象/资源所有权图、一个可复现的验证记录。没有真实后端或硬件时，明确标注“只完成静态追踪”，不要把推测写成已验证事实。
-
-## 4. 阶段零：建立可运行基线（3～5 小时）
-
-**目标：**能说明哪些文件进入主程序，能配置 Debug 并编译，知道运行还依赖哪些外部环境。
-
-**阅读顺序：**[`CMakeLists.txt`](../CMakeLists.txt) → [`CMakePresets.json`](../CMakePresets.json) → [`.vscode/settings.json`](../.vscode/settings.json) → [`main.cpp`](../main.cpp)。
-
-**操作：**
-
-1. 在 Windows + MSVC 开发环境中，用 VS Code 的 CMake Tools 选择 `local-msvc-debug`，配置并生成 `CourseStudio`。当前机器的 `local-msvc-debug` 位于未纳入 Git 的 `CMakeUserPresets.json`；新克隆项目时需自行指定 `CMAKE_PREFIX_PATH`（Qt 6）、`OpenCV_DIR` 和 `FFMPEG_ROOT`，或创建对应的本地预设。
-2. 记录 `build/ninja-debug`、`compile_commands.json`、可执行文件的实际位置，以及运行时 Qt、OpenCV、FFmpeg DLL 的来源。
-3. 看清主目标包含根目录和 `Core/Model/Net/Record/UI/VFX`，并排除了部分演示文件；`CourseStudioCudaIndex` 只用于可选 CUDA 源码索引。
-4. 记录配置、编译、启动各自的结果。当前 CMake 没有注册 CTest；后续各阶段主要靠断点、受控手工场景和必要的小型验证。
-
-**完成标准：**能解释公共预设与本地依赖预设的区别，并能在干净构建目录复现 Debug 构建。编译成功不等于登录、后端、摄像头和推流都已可用。
-
-## 5. 阶段一：补齐阅读所需基础（6～9 小时）
-
-只补项目马上会用到的知识：
-
-- C++20：RAII、`unique_ptr`/`shared_ptr`/`weak_ptr`、移动语义、lambda 捕获、`mutex` 与 `atomic`。
-- Qt：`QObject` 父子关系、信号与槽、`Qt::QueuedConnection`、事件循环、`QThread`、`deleteLater()`。
-- Windows 媒体：COM/`ComPtr`、D3D11 device/context/texture/SRV、WGC 与 WASAPI 的角色。
-- 音视频：BGRA、YUV/NV12、采样率、帧率、PTS、编码器、封装器与推流地址。
-
-**对照源码：**[`main.cpp`](../main.cpp) 的 `deleteLater()`；[`UI/Screen/Scene.h`](../UI/Screen/Scene.h) 的共享所有权；[`Core/SceneCompositor.h`](../Core/SceneCompositor.h) 的锁和原子状态；[`Record/FFmpegRecorder.h`](../Record/FFmpegRecorder.h) 的线程与 FFmpeg 对象。
-
-**完成标准：**能说出这些类型保护什么生命周期，并解释 Qt UI 对象为何不能任意从工作线程直接修改。
-
-## 6. 阶段二：启动、登录与页面路由（6～9 小时）
-
-**阅读顺序：**[`main.cpp`](../main.cpp) → [`UI/Login/LoginWidget.cpp`](../UI/Login/LoginWidget.cpp) → [`UI/Login/UserMgr.cpp`](../UI/Login/UserMgr.cpp) / [`Net/Http/AuthService.cpp`](../Net/Http/AuthService.cpp) → [`UI/Pattern/WorkSpaceWindow.cpp`](../UI/Pattern/WorkSpaceWindow.cpp) → [`UI/Pattern/WorkSpaceBusinessController.cpp`](../UI/Pattern/WorkSpaceBusinessController.cpp)。
-
-**跟踪两个动作：**一次登录成功；点击“场景设置”或“直播课程”。找出 `loginCompleted`、`handleModeSelection()`、`requestViewSwitch`、`handleViewSwitchRequest()` 和 `handleLiveRoomEntry()` 的触发顺序。区分本地用户数据与 HTTP 登录路径，记录实际采用哪条。
-
-**练习：**画出 `WorkSpaceWindow`、业务控制器、`ScreenWindow` 和课程选择页的创建/持有关系；在调试器中观察切页时旧页面的 `suspendRendering()` 与新页面的 `resumeRendering()`。
-
-**完成标准：**不靠猜测，能说明一个按钮点击后为何进入对应页面，以及登录或请求失败时用户看到什么。
-
-## 7. 阶段三：场景、图层、资源与持久化（10～14 小时）
-
-**阅读顺序：**[`Model/Types.h`](../Model/Types.h) → [`Model/ISource.h`](../Model/ISource.h) → [`UI/Screen/Scene.h`](../UI/Screen/Scene.h) → [`UI/Screen/SceneItem.h`](../UI/Screen/SceneItem.h) → [`Model/SceneManager.cpp`](../Model/SceneManager.cpp) → [`UI/Utils/SceneRepository.cpp`](../UI/Utils/SceneRepository.cpp) → [`UI/Screen/SceneViewController.cpp`](../UI/Screen/SceneViewController.cpp)。
-
-**追踪：**创建场景 → 添加一个图片资源 → 调整图层 → 保存 → 重新加载。记下 UUID、云端 ID、`SceneItem` 的变换数据和 `Scene::toJson()` 在哪一层产生；比较本地文件保存与 `ResourceService` 云端同步。
-
-**练习：**手工画出 `Scene → SceneItem → ISource` 关系；用一个只含图片的场景检查序列化前后的字段。再跟踪 `removeSource()` 到资源回收信号。
-
-**完成标准：**能说明场景所有权、图层顺序、资源替换和本地/云端合并的边界；能解释为什么不能在渲染仍使用纹理时立即释放源对象。
-
-## 8. 阶段四：视频源与采集（10～14 小时）
-
-**阅读顺序：**[`Core/IVideoSource.h`](../Core/IVideoSource.h) → [`Model/SourceFactory.h`](../Model/SourceFactory.h) → [`Model/SourceProxies.h`](../Model/SourceProxies.h) → [`Core/ImageFileSource.cpp`](../Core/ImageFileSource.cpp) / [`Core/VideoFileSource.cpp`](../Core/VideoFileSource.cpp) → [`Core/CameraCapture.cpp`](../Core/CameraCapture.cpp) / [`Core/WGCCapture.cpp`](../Core/WGCCapture.cpp) → [`Core/DX11Context.cpp`](../Core/DX11Context.cpp)。
-
-先用图片源建立无硬件路径，再看视频文件、摄像头、窗口/显示器采集。逐一确认每种源何时 `start()`/`stop()`，怎样向合成器提供纹理，设备丢失或窗口消失时会怎样。
-
-**练习：**为四类源各画一张“数据进入 → 纹理产生 → 纹理使用 → 停止释放”小图；用调试器记录至少一种源的启动与停止。
-
-**完成标准：**能区分 CPU 图像、GPU 纹理和源元数据，指出 D3D11 device/context 的所有者。
-
-## 9. 阶段五：编辑器、D3D11 合成与预览（12～18 小时）
-
-**阅读顺序：**[`UI/Screen/ScreenWindow.cpp`](../UI/Screen/ScreenWindow.cpp) → [`UI/Screen/CanvasView.cpp`](../UI/Screen/CanvasView.cpp) → [`UI/Screen/VisualItemProxy.cpp`](../UI/Screen/VisualItemProxy.cpp) → [`Core/SceneCompositor.cpp`](../Core/SceneCompositor.cpp) → [`Core/TexturePool.cpp`](../Core/TexturePool.cpp) → [`Core/DX11Filters.h`](../Core/DX11Filters.h)。
-
-**主链：**`SceneViewController::sceneSwitched` → `ScreenWindow` 创建/切换 `SceneCompositor` → `renderLoop()` → `frameReady` → `CanvasView::updateBackgroundImage()`。再追踪直播模式的 `yuvFrameReady` 与 `LiveController::handleYuvFrame()`。
-
-**必须回答：**编辑与直播模式的帧率、分辨率和输出有何区别？`Qt::QueuedConnection` 保护哪条跨线程路径？切换场景时为何先停旧合成器？预览 generation 标记防止什么旧帧问题？
-
-**练习：**仅添加一张静态图片，记录一帧的宽高、格式、时间戳和线程；切场景时检查旧合成器和纹理的释放顺序。
-
-**完成标准：**能画出完整的视频帧数据流与资源所有权图，解释预览和编码输出为何走不同分支。
-
-## 10. 阶段六：摄像头特效与模型资源（6～10 小时）
-
-**阅读顺序：**[`Core/CameraCapture.cpp`](../Core/CameraCapture.cpp) → [`VFX/VideoEffectSystem.cpp`](../VFX/VideoEffectSystem.cpp) → [`VFX/ConcreteEffects.cpp`](../VFX/ConcreteEffects.cpp) → [`VFX/FaceTracker.cpp`](../VFX/FaceTracker.cpp) → [`VFX/CameraSettingsDialog.cpp`](../VFX/CameraSettingsDialog.cpp)。
-
-**追踪：**特效管理器何时创建、特效怎样排序和启停、图像在哪个格式上处理、设置如何从 UI 传入。实际模型加载路径指向 `assets/models/face_detection_yunet_2023mar.onnx`；当前源码未直接引用根目录的 [`lbfmodel.yaml`](../lbfmodel.yaml)。把“仓库有这个文件”和“运行时确实使用它”分开验证。
-
-**完成标准：**能说明一个特效开关从界面到处理函数的路径，并能判断模型缺失时哪条功能受影响。
-
-## 11. 阶段七：音频采集与混音（5～8 小时）
-
-**阅读顺序：**[`Core/WasapiCapturer.h`](../Core/WasapiCapturer.h) / [`Core/WasapiCapturer.cpp`](../Core/WasapiCapturer.cpp) → [`UI/Live/LiveController.cpp`](../UI/Live/LiveController.cpp) → [`Record/RecordController.h`](../Record/RecordController.h) → [`Record/FFmpegModules.h`](../Record/FFmpegModules.h) 中的 `AudioDSP` / `AudioEncoder`。
-
-**追踪：**麦克风与系统 loopback 的设备选择、采样格式、`audioDataReady`、音量表、混音和编码。记录 PCM 样本数如何换算为时间，与视频 PTS 如何对齐。
-
-**完成标准：**能解释静音、设备不可用和采样率不一致时该观察哪些状态；能说明下播时两个音频采集线程如何结束。
-
-## 12. 阶段八：录制、编码、封装与推流（12～18 小时）
-
-**阅读顺序：**[`Record/RecorderConfig.h`](../Record/RecorderConfig.h) → [`UI/Utils/AppConfig.cpp`](../UI/Utils/AppConfig.cpp) → [`Record/RecordController.h`](../Record/RecordController.h) → [`Record/FFmpegRecorder.cpp`](../Record/FFmpegRecorder.cpp) → [`Record/FFmpegModules.h`](../Record/FFmpegModules.h)。
-
-先研究**只录制本地文件**的路径：`startRecord()`、`pushNV12Frame()`、`pushAudioData()`、`run()`、`VideoEncoder`/`AudioEncoder`、`FileMuxer`、`stopRecord()`。再加入 `StreamMuxer`、`PacketQueue`、`StreamSender` 和多个推流目标。
-
-**练习：**为一帧视频和一段音频各做一张时间戳表；说明录制与推流共用哪些编码结果；追踪“目标地址失败”“队列堆积”“停止时 flush”三个分支。
-
-**完成标准：**能从按钮动作走到输出文件或推流包，知道编码、封装和发送各自负责什么，并能说明停机时先停止输入还是先释放封装器。
-
-## 13. 阶段九：直播业务、HTTP 与云端同步（10～14 小时）
-
-**阅读顺序：**[`Net/Http/ApiConfig.h`](../Net/Http/ApiConfig.h) → [`Net/Http/HttpManager.cpp`](../Net/Http/HttpManager.cpp) → [`Net/Http/AuthService.cpp`](../Net/Http/AuthService.cpp) → [`Net/Http/ResourceService.cpp`](../Net/Http/ResourceService.cpp) / [`Model/LiveService.cpp`](../Model/LiveService.cpp) → [`UI/Live/LiveSelectionController.cpp`](../UI/Live/LiveSelectionController.cpp) → [`UI/Live/LiveController.cpp`](../UI/Live/LiveController.cpp)。
-
-**主链：**选直播间 → 取得房间详情和场景 ID → `ScreenWindow::startLiveCourse()` → `LiveController::startLiveProcess()` → 配置校验/房间请求 → `realStartLive()` → 状态轮询 → `stopLive()` → 录制文件上传。注意只录制和启用推流时的启动分支不同。
-
-**练习：**为每个 HTTP 请求列出 URL、方法、请求体、响应信号、调用者和失败反馈。使用受控测试账号和测试端点观察，不对真实直播间执行练习性开播、上传或删除。
-
-**完成标准：**能解释网络响应如何回到 UI/控制器、云端推流地址与本地配置如何协调，以及异常状态轮询和下播上传的时序。
-
-## 14. 阶段十：并发、失败与安全停机（8～12 小时）
-
-重新审视 [`Core/HighPrecisionThread.h`](../Core/HighPrecisionThread.h)、[`Core/SceneCompositor.cpp`](../Core/SceneCompositor.cpp)、[`Core/WasapiCapturer.cpp`](../Core/WasapiCapturer.cpp)、[`Record/FFmpegRecorder.cpp`](../Record/FFmpegRecorder.cpp)、[`UI/Live/AIDataBridge.cpp`](../UI/Live/AIDataBridge.cpp) 和 [`UI/Pattern/WorkSpaceWindow.cpp`](../UI/Pattern/WorkSpaceWindow.cpp)。
-
-为 UI 线程、渲染线程、音频线程、录制/发送线程画线程图。逐项验证：切页、切场景、采集设备断开、网络失败、下播和退出程序时，谁先停止生产数据，谁等待工作线程结束，谁最后释放纹理、COM 与 FFmpeg 对象。
-
-**练习：**选择一条不涉及真实直播的失败路径，用日志和断点记录完整回收顺序。顺手检查 `main.cpp` 中 WebEngine 运行参数、默认账号和令牌日志等现有配置是否符合你计划的部署环境；这是独立审查题，不能仅凭注释认定安全。
-
-**完成标准：**能给出至少五个资源的“创建者 → 使用者 → 释放者”表，并说明一种可能的悬空引用、竞态或重复停止风险。
-
-## 15. 阶段十一：外围能力与第一次独立修改（6～10 小时）
-
-最后再看 [`UI/Live/AIDataBridge.cpp`](../UI/Live/AIDataBridge.cpp)、[`Core/SharedMemoryPublisher.h`](../Core/SharedMemoryPublisher.h)、[`Core/IVirtualCamPublisher.h`](../Core/IVirtualCamPublisher.h) 和 [`Cuda/`](../Cuda/)。先确认这些功能在当前主目标中的接入状态；尤其不要把独立 CUDA 索引目标当成应用已经使用 CUDA 的证据。
-
-选择一个小而完整的改动，例如：为场景保存添加一个可见的错误提示，或为本地录制路径增加校验。修改前写出调用链和预期结果，修改后重新构建、复现正常路径与失败路径，并画出修改影响范围。
-
-**完成标准：**能独立说明“为什么改这里、还会影响哪里、如何证明没有破坏主链”。
-
-## 16. 参考节奏
-
-阶段用时合计约 **94～141 小时**。下表把跨周阶段的时间拆分到对应周；每周投入并不均匀，第十周任务较重。若每周固定学习 8～12 小时，可以把未完成的内容顺延，不必赶进度。
-
-| 周次 | 主任务 | 预计投入（本周） | 当周产物 |
+| 模块 | 构建或运行角色 | 核心职责 | 学习阶段 |
 | --- | --- | --- | --- |
-| 1 | 阶段零、一：构建基线、Qt/C++ 所有权 | 9～14 小时（零 3～5；一 6～9） | 环境记录、对象生命周期速查表 |
-| 2 | 阶段二：登录与工作台路由 | 6～9 小时 | 从登录到场景页的时序图 |
-| 3 | 阶段三：场景和图层模型 | 5～7 小时（阶段三上半） | Scene/SceneItem/ISource 所有权图 |
-| 4 | 阶段三：本地保存和云端同步 | 5～7 小时（阶段三下半） | JSON 字段表、保存/加载断点记录 |
-| 5 | 阶段四：图片/视频文件源 | 5～7 小时（阶段四上半） | 无硬件视频源路径图 |
-| 6 | 阶段四、五：摄像头/WGC 与编辑器 | 11～16 小时（四 5～7；五 6～9） | 采集到预览的帧路径图 |
-| 7 | 阶段五、六：合成、预览和特效 | 12～19 小时（五 6～9；六 6～10） | 编辑/直播模式差异表 |
-| 8 | 阶段七：WASAPI 与音频时间线 | 5～8 小时 | 音频线程和样本时间戳图 |
-| 9 | 阶段八：本地录制 | 6～9 小时（阶段八上半） | 帧到输出文件的调用链 |
-| 10 | 阶段八、九：推流与直播接口 | 16～23 小时（八 6～9；九 10～14） | 请求/响应表、启动与下播时序图 |
-| 11 | 阶段十：失败、取消与停机 | 8～12 小时 | 线程图、资源释放顺序表 |
-| 12 | 阶段十一：外围能力和小修改 | 6～10 小时 | 变更说明、构建与回归记录 |
+| [CMakeLists.txt](../CMakeLists.txt)、[main.cpp](../main.cpp) | Windows 主程序 | 构建范围、依赖、启动与窗口交接 | 0、2 |
+| [UI/Login](../UI/Login/)、[UI/Pattern](../UI/Pattern/)、[Net/Http](../Net/Http/) | 界面与业务接入 | 登录、工作台路由、素材与房间请求 | 2、12 |
+| [Model](../Model/)、[UI/Screen](../UI/Screen/)、[UI/Utils](../UI/Utils/) | 场景编辑器 | 源与图层、变换、保存、预览和切换场景 | 4、6、13 |
+| [Core](../Core/) | 采集与合成 | 图片和动态源、D3D11 纹理、WASAPI 音频 | 6、8、11 |
+| [VFX](../VFX/) | 摄像头特效 | 图像处理、人脸检测及关键点驱动的效果 | 10 |
+| [Cuda](../Cuda/) | 独立 GPU 计算实验 | 像素提亮、BGRA 转 NV12 核函数与 D3D11 纹理互操作 | 10 |
+| [Record](../Record/)、[UI/Live](../UI/Live/) | 录制与直播 | 编码封装、推流、房间控制、AI 采样、停止流程与音频转发修正 | 11～14 |
 
-## 17. 最终验收清单
+主程序默认使用 D3D11 合成画面、使用 OpenCV 处理摄像头特效。CUDA 环境和独立实验放在[阶段十](#stage-10)，可以先完成主程序的构建和预览。
 
-- [ ] 不看源码，能画出启动、登录、场景编辑、直播的主要对象关系。
-- [ ] 能从 UI 点击追到 `SceneManager`、`Scene`、`SceneItem` 和保存/加载。
-- [ ] 能追踪一帧图片从源到 D3D11 合成、预览、NV12、编码、封装的路径。
-- [ ] 能追踪一段麦克风 PCM 到混音和音频包的路径。
-- [ ] 能解释编辑与直播模式在帧率、分辨率、输出上的区别。
-- [ ] 能区分本地录制、推流、直播间状态变更和录制文件上传。
-- [ ] 能列出各工作线程和五类核心资源的停止/释放顺序。
-- [ ] 能说出登录失败、设备丢失、网络失败、下播时的实际处理路径。
-- [ ] 能指出 CUDA 实验代码与主程序的边界，判断模型文件是否被运行时引用。
-- [ ] 能在不依赖助手的情况下完成一项小改动，并留下可复现的验证记录。
+### 2.2 项目分工
 
-## 18. 第一轮学习：现在就做
+| 项目 | 已学或本次主责 | 本规划的边界 |
+| --- | --- | --- |
+| ENET | Linux 网络库、信令、RTMP 服务与分发 | 复用发送队列和一推一拉的观察方法；它不是 CourseStudio 的业务后端。 |
+| ECloudAssistant | Qt 客户端、单路远程桌面采编、播放与关闭 | 复用 Qt、WASAPI、FFmpeg 和线程经验；本次不重写播放器或 RTMP 协议栈。 |
+| CourseStudio | 多源编辑、GPU 合成、本地录制与课程直播 | 学客户端怎样调用房间 API 和推送媒体；不要求实现业务后台或部署生产级 SRS。 |
 
-1. 记录当前 Git 提交、CMake 预设和 Debug 构建结果。
-2. 只读 `main.cpp`、`LoginWidget`、`WorkSpaceWindow`、`WorkSpaceBusinessController`，画出“登录成功 → 进入场景设置”的时序图。
-3. 在 `loginCompleted`、`handleModeSelection()` 和 `handleViewSwitchRequest()` 下断点；若后端不可用，先完成静态调用链并标记未验证部分。
-4. 用本文件的记录模板写第一页学习笔记。完成这条最短控制流后，再进入场景与媒体管线。
+### 2.3 总体执行顺序
+
+基础放在第一次使用之前。媒体部分先用一张静态图片验证合成与预览，再把窗口和摄像头接到同一场景。这样检查动态画面时，已经知道一帧图像应怎样到达画布。[静态图片合成](#stage-6) · [动态采集接入](#stage-8)
+
+录制部分先留下两路音频的来源标识、混音配置和成片。修正转发代码后，复用同一组输入和配置，才能把改前、改后的结果逐项对照。[本地录制](#stage-11) · [音频来源修正](#stage-14)
+
+## 3. 已知基础与时间口径
+
+### 3.1 已知基础与阶段归属
+
+| 主题 | 当前起点 | 安排 |
+| --- | --- | --- |
+| C++、Linux socket/epoll | 能独立写代码并解释 | 直接复用；不另设语法或网络库阶段。 |
+| 并发、数据库 | 有经验但理解不完整 | 对象与线程在实际路径中核对，关闭集中在阶段十三；本项目不要求补数据库实现。 |
+| Qt、音视频与 FFmpeg | 用过；先完成前两项再进入本项目 | 按实际掌握程度复用。QSS/DPI 随登录界面学，来源标识、混音与时间基随录制学。 |
+| RTMP、Windows 采集、OpenGL 播放 | 在前两项中首次系统接触 | 复用已理解的部分；会拉流播放不代表会多源合成，也不要求重做两端联调。 |
+| HTTP/Token、二维图形与 GPU、COM/WinRT、OpenCV | 本人确认均从零开始 | 按首次使用的位置学：[HTTP](#stage-1)、[二维坐标](#stage-3)、[COM 与 GPU 绘制](#stage-5)、[WinRT 采集](#stage-7)、[OpenCV](#stage-9)。每项后面紧跟项目实践。 |
+
+### 3.2 阶段任务与估时口径
+
+下表按实际学习顺序估时。基础阶段含首次学习和小练习，项目阶段含读码、局部验证与脱稿复述。阶段十四复用阶段十一的改前记录，用时包括补齐缺少的来源记录、修改转发代码、构建和复测。前两个项目、环境排障和等待设备或账号的时间另计。配套讲义以后按阶段编号生成。
+
+| 阶段 | 主题 | 参考用时 | 学习重点 |
+| --- | --- | ---: | --- |
+| [0](#stage-0) | 工程与构建基线 | 3～6 小时 | 核对构建、启动及实践入口 |
+| [1](#stage-1) | HTTP、JSON 与 Token 基础 | 4～8 小时 | 用样例完成登录和资料请求，再判断失败发生在哪一步 |
+| [2](#stage-2) | 登录、工作台与页面路由 | 3～5 小时 | 从业务结果跟到界面动作 |
+| [3](#stage-3) | 二维坐标与图层基础 | 6～10 小时 | 用两个矩形核对坐标、视图缩放与遮挡顺序 |
+| [4](#stage-4) | 场景编辑与布局持久化 | 5～8 小时 | 留下可供恢复对照的布局记录 |
+| [5](#stage-5) | 像素、COM 与 D3D11 基础 | 20～34 小时 | 先清色读回，再绘制带纹理的矩形 |
+| [6](#stage-6) | 静态图片合成与预览 | 8～12 小时 | 找出预览与编码输入的分叉 |
+| [7](#stage-7) | WinRT 与视频采集基础 | 10～18 小时 | 对照两类采集的启停调用，用记事本验证首帧 |
+| [8](#stage-8) | 动态采集接入场景 | 6～10 小时 | 将窗口或摄像头接入已知合成路径 |
+| [9](#stage-9) | OpenCV 与人脸检测基础 | 8～14 小时 | 静态图运算、检测框与关键点 |
+| [10](#stage-10) | 摄像头特效接入与 CUDA 独立实验 | 12～21 小时 | 验证滤镜与贴纸，配置 CUDA 环境并核对逐像素计算 |
+| [11](#stage-11) | 音频处理与本地录制 | 10～16 小时 | 分开验证两路输入、成片与文件收尾 |
+| [12](#stage-12) | 云端业务、直播推流与拥塞处理 | 9～15 小时 | 核对布局恢复，区分房间请求、发送与播放 |
+| [13](#stage-13) | 旁路、停机与主链联调 | 7～12 小时 | 切换两个场景，核对停机顺序，复现一次图片加载失败 |
+| [14](#stage-14) | 修正录制时的音频来源标识 | 4～8 小时 | 对照改前、改后的来源标识，有真机条件的组再核对回放 |
+| **合计** | | **115～197 小时** | 以阶段验收决定是否继续，不按时限通关。 |
+
+### 3.3 各阶段怎样验收
+
+基础阶段完成对应的小练习。项目阶段完成练习后，选一次操作，脱稿讲清自己做了什么、数据经过哪些模块、哪条观察支持自己的判断。按本阶段要求保留记录，后续直接复用。
+
+**缺少设备、账号或素材时**，勾选已完成的替代练习并注明依据（实测、源码核对或纸面推演）。完成其余可做项后即可继续学习。实测结果符合预期记“通过”，与预期不符记“未通过”。因缺条件无法使用的入口记“阻断”，写明原因，对应的运行结果留作“待验证”。如果该项没有替代练习，先做后续不依赖它的部分。
+
+<a id="stage-0"></a>
+
+## 4. 阶段零：工程与构建基线
+
+### 本阶段先补什么
+
+复用前项的 CMake/MSVC 经验，只核对本项目的 Windows SDK、Qt WebEngine、OpenCV 和 FFmpeg 依赖。
+
+### 目标与阅读顺序
+
+1. 从 [CMakeLists.txt](../CMakeLists.txt) 确认主程序、排除的演示代码与 CUDA 实验的关系。
+2. 对照 [CMakePresets.json](../CMakePresets.json) 与 [main.cpp](../main.cpp)，定位 Debug 构建目录、可执行文件和第一个窗口。
+
+### 实践条件盘点
+
+只核对入口与条件，不提前学习云端协议，也不试开播。工作台可见不等于具备后续操作权限。
+
+| 后续实践 | 现在确认什么 | 条件不满足时 |
+| --- | --- | --- |
+| 场景编辑与保存 | 能否进入编辑器，是否有获准创建或编辑的测试场景；新建入口有[场景权限检查](../UI/Utils/SceneCreateWidget.cpp)。 | 继续二维变换练习和模型读码；编辑与写盘留待实测。 |
+| 本地录制 | 能否从工作台取得[测试房间详情](../UI/Live/LiveSelectionController.cpp)、进入录制页并选到可用场景。记下测试程序目录，阶段十一要核对该目录下的录制配置。 | 继续追编码与封装路径，文件回放留待取得测试入口。 |
+| 设备、特效、网络播放 | 分别核对麦克风、系统回环、摄像头、YuNet 权重和获准使用的推流接收端。 | 哪一项缺失就标记哪一项；不阻断静态图片、D3D11 和 OpenCV 基础学习。 |
+
+### 练习与验收
+
+- [ ] 记下代码版本和 CMake 预设，依次配置、编译、启动。成功时记下首个窗口，失败时保留出错步骤和第一条相关错误。
+- [ ] 记录各实践入口“可用／阻断／待确认”及原因。缺权限时不在真实课程或素材上代做练习。
+
+<a id="stage-1"></a>
+
+## 5. 阶段一：HTTP、JSON 与 Token 基础
+
+### 本阶段先补什么
+
+从零学 HTTP，不把已有 TCP 经验当作会使用 Web API。先不接扫码页面或真实账号。
+
+### 目标与阅读顺序
+
+1. 先学请求方法、资源路径、头、正文和状态码，再读嵌套 JSON 字段。
+2. 围绕“登录取凭据 → 带凭据获取资料”安排一次请求与响应推演，最后补 Qt 异步完成通知。
+
+### 练习与验收
+
+- [ ] 从未登录状态开始，用纸面样例串起两次请求。在成功的登录响应中圈出 `data.access_token`，用虚构值填好下一次资料请求的认证头。两次请求都标出方法、路径和响应状态。
+- [ ] 每次从同一起点重做，只替换登录结果：连接失败且没有响应、收到 HTTP 401、收到 HTTP 200 但正文缺少 Token。逐项写下收到的证据，以及是否可以保存新凭据并继续请求资料。
+
+<a id="stage-2"></a>
+
+## 6. 阶段二：登录、工作台与页面路由
+
+### 本阶段先补什么
+
+复用阶段一。QSS/DPI、轮播布局和 Qt 信号接收对象只随当前界面读，不另开 UI 基础课。
+
+### 目标与阅读顺序
+
+1. 对照 [LoginWidget](../UI/Login/LoginWidget.cpp)、[AuthService](../Net/Http/AuthService.cpp) 和 [UserMgr](../UI/Login/UserMgr.cpp)，辨认扫码、自动登录和模拟分支。
+2. 从 [main.cpp](../main.cpp) 跟到[工作台业务控制器](../UI/Pattern/WorkSpaceBusinessController.cpp)，只追一次“进入场景设置”。
+
+### 核心链路
+
+登录结果 → `loginCompleted` → 创建工作台 → 选择工作模式 → 进入场景页。
+
+### 练习与验收
+
+- [ ] 选一条可用的登录路径，记下谁发出 `loginCompleted`、这次凭据从哪里来。在工作台点“场景设置”，核对 `handleModeSelection` 收到的标题和实际打开的页面。缺测试账号时，沿自动登录分支标出相同的调用点，把运行结果留待验证。
+- [ ] 对照阶段一的登录响应，指出上一步哪条记录能证明页面已切换，以及要证明本次认证成功还需要看到哪条响应。
+
+<a id="stage-3"></a>
+
+## 7. 阶段三：二维坐标与图层基础
+
+### 本阶段先补什么
+
+从零学二维表示。此处只解决“图摆在哪里”，不开始学纹理或显卡接口。
+
+### 目标与阅读顺序
+
+1. 依次认识图元、场景、视图三种坐标，用同一个矩形比较平移、缩放与旋转。
+2. 加入第二个图层，只改变层级，预测两层重叠区域的显示结果。
+
+### 练习与验收
+
+- [ ] 在 Qt 小练习里叠放红、蓝两个不透明矩形。先把红块向右移动 10 个场景单位，再单独把视图放大到两倍。每次先预测，再核对红块左上角的场景坐标和映射到视口的位置。
+- [ ] 保持两个矩形相交，只交换它们的层级。用重叠处的颜色验证谁在上面，再检查两个矩形的位置、大小。把同样的核对方法用到下一阶段保存的布局。
+
+<a id="stage-4"></a>
+
+## 8. 阶段四：场景编辑与布局持久化
+
+### 本阶段先补什么
+
+复用阶段三的变换与层级；在第一次保存时补本地 UUID、云端 ID 和布局 JSON，不展开网络同步。
+
+### 目标与阅读顺序
+
+1. 从 [Scene](../UI/Screen/Scene.cpp)、[SceneItem](../UI/Screen/SceneItem.cpp) 和 [ISource](../Model/ISource.h) 区分场景、摆放实例与素材来源。
+2. 通过[编辑代理](../UI/Screen/VisualItemProxy.cpp)跟一次拖动，再由[场景管理](../Model/SceneManager.cpp)追到[本地仓储](../UI/Utils/SceneRepository.cpp)。
+
+### 阅读重点
+
+哪个对象保存变换？两层引用同一素材时靠什么区分？本地布局已写入是否足以证明云端已同步？
+
+### 练习与验收
+
+- [ ] 在可编辑的测试场景里将同一图片素材放入两层。用图层工具调整上下顺序，确认两层的 `zOrder` 不同，再保存布局。拖动前复制一份已写出的 JSON，记下场景标识，以及上、下两层各自的 `itemUuid`、源标识、位置和层级。
+- [ ] 只拖动下层，再保存一次。按 `itemUuid` 对照两份 JSON，确认下层位置已变、上层位置和上下顺序与原来一致。留下这两份记录：[阶段六](#stage-6)用上层做预览练习，[阶段十二](#stage-12)用下层的位置和两层的相对顺序核对恢复结果。
+
+<a id="stage-5"></a>
+
+## 9. 阶段五：像素、COM 与 D3D11 基础
+
+### 本阶段先补什么
+
+这是第一次系统接触 GPU。先从内存中的像素开始，不要求同时理解采集、编码或整个渲染循环。
+
+### 目标与阅读顺序
+
+1. 先学 BGRA 通道、尺寸和行距，再区分 CPU 图像缓冲与 GPU 纹理。
+2. 学 COM 接口、引用计数和 `ComPtr`，明确持有、借用与释放。
+3. 区分设备、上下文、渲染目标视图（RTV）和 staging 资源，先跟一次离屏清色、复制和回读。
+4. 再用着色器资源视图（SRV）读取一张贴图，通过 [DX11Context::drawTexture](../Core/DX11Context.cpp) 把它画到目标矩形。最后认识 NV12 两个平面的布局，为下一阶段的输出分支做准备。
+
+后续讲义要用阶段三向右移动的矩形讲清**二维位置怎样决定 GPU 绘制结果**。给矩形贴上同一张图，结合 `drawTexture` 说明场景坐标如何换算为绘制位置、顶点着色器如何定位矩形、纹理坐标（UV）如何指定取色位置，以及像素着色器如何采样。最后用这次移动解释为什么图片在画布上的位置变了，图案仍保持原样。
+
+### 阅读重点
+
+创建视图是否复制像素？渲染线程还在使用纹理时，谁保持它有效？格式转换与显存回读是不是同一步？
+
+### 练习与验收
+
+后续讲义提供一个复用项目 `DX11Context` 的 D3D11 小程序，写清如何在本机独立构建和运行。即使暂时进不了场景编辑器，也可以用它在同一张离屏纹理上完成下面两项练习。
+
+- [ ] **清色与读回。** 把一张离屏纹理清成红色，预测一个像素的 BGRA 值，再从 staging 资源读回核对，确认清色和复制成功。
+- [ ] **纹理绘制与行距。** 从目标纹理左上角按原尺寸绘制一张前两行颜色不同的贴图，指出输入 SRV、输出 RTV 和变化区域。讲义的小程序应在 `DX11Context::mapRead` 映射 staging 纹理的回调中展示目标纹理宽度、实际行距 `RowPitch` 和前两行的首像素。用行距找到第二行，核对两行颜色，再比较 `RowPitch` 与宽度 × 4，记下本次每行的填充字节数（可以为 0）。
+
+<a id="stage-6"></a>
+
+## 10. 阶段六：静态图片合成与预览
+
+### 本阶段先补什么
+
+复用阶段四的场景、阶段五的纹理和读回知识。只在预览跨线程交付处核对 Qt 排队连接。
+
+### 目标与阅读顺序
+
+1. 从 [ImageFileSource](../Core/ImageFileSource.cpp) 跟到 [TexturePool](../Core/TexturePool.cpp)，定位一次上传与后续纹理复用。
+2. 在 [SceneCompositor](../Core/SceneCompositor.cpp) 中跟一次图层移动，将位置与尺寸对应到阶段五的 `drawTexture` 参数，再沿合成结果找到 [CanvasView](../UI/Screen/CanvasView.cpp) 的预览位置。
+
+### 核心链路
+
+图片源 → 纹理池 → 合成目标 → `frameReady` → 画布；直播运行模式另有 NV12 转换、回读与 `yuvFrameReady` 分支。
+
+### 练习与验收
+
+- [ ] 打开阶段四的场景，观察图片加载时 `ImageFileSource::getTexture` 返回的纹理。选中上层，在场景模型中核对它的 `itemUuid`，再用当前层级和位置找到合成器中对应的绘制。记下场景横坐标和传给 `drawTexture` 的横坐标。
+  向右拖动图层并松手。编辑器有吸附，用场景横坐标的实际变化量乘以“渲染画布宽度 ÷ 逻辑场景宽度”，预测渲染位移。再核对同一层两次绘制的横坐标差，在 `CanvasView::updateBackgroundImage` 确认收到非空预览帧、记下尺寸，并在画布上确认新位置。
+- [ ] 从同一合成目标画出 Qt 预览与 NV12 录制输入两条路径，标出预览的节流位置和 NV12 输出的运行条件。本阶段用 `frameReady` 之后的非空画布图像验证预览。到[阶段十一](#stage-11)做短录时，再用 `handleYuvFrame` 收到的尺寸和字节数验证 `yuvFrameReady` 的输出。
+
+<a id="stage-7"></a>
+
+## 11. 阶段七：WinRT 与视频采集基础
+
+### 本阶段先补什么
+
+复用阶段五的 COM 与纹理概念，从零补 C++/WinRT 对象、异步调用及事件订阅。
+
+### 目标与阅读顺序
+
+1. 先辨认线程初始化、异步操作完成与到帧回调的边界。
+2. 分别整理 WGC 的采集项、帧池和会话，以及摄像头的媒体源和帧读取器；暂不加特效。
+
+### 练习与验收
+
+- [ ] 对照 [WGCCapture](../Core/WGCCapture.cpp) 和 [CameraCapture](../Core/CameraCapture.cpp)，各填一行“订阅到帧事件 → 启动采集 → 回调中取帧 → 停止并释放对象”。每一格都能回到一处具体调用。
+- [ ] 在阶段六的静态背景上添加一个显示大字 A 的记事本窗口，在 `TryGetNextFrame` 观察一次非空帧。保留窗口和图层，交给阶段八继续追这路画面。有摄像头时也在 `TryAcquireLatestFrame` 核对一次取帧结果。缺少入口或设备的那一路注明“仅源码核对”。
+
+<a id="stage-8"></a>
+
+## 12. 阶段八：动态采集接入场景
+
+### 本阶段先补什么
+
+沿用阶段六的静态背景和阶段七的到帧路径，只补动态源的新帧标志、纹理更新策略。
+
+### 目标与阅读顺序
+
+1. 对照 [IVideoSource](../Core/IVideoSource.h) 和 [WGCCapture](../Core/WGCCapture.cpp)，从测试窗口的到帧事件跟到可用纹理。
+2. 再读 [CameraCapture](../Core/CameraCapture.cpp)，从摄像头实际取帧的回调追到纹理池，确认动态源与静态源在哪里进入同一合成路径。
+
+### 阅读重点
+
+到帧次数是否等于重绘次数？合成器取的是哪一帧？移除源时，采集端和渲染端分别何时不再使用它？
+
+### 练习与验收
+
+- [ ] 把阶段七记事本里的 A 改成 B，依次核对窗口源更新、合成器取得该源纹理、画布出现 B。移除窗口图层，以“背景仍在、文字消失”验收图层移除。共享源可能仍被持有。在这路采集会话实际结束时，用观察到的 `WGCCapture::stop()` 补全阶段七的停止记录。若本次只看到图层消失，就将采集停止记为“仅源码核对”。
+- [ ] 有摄像头时，在滤镜中选择“原图”，保持其他特效设置不变，移动镜头前的彩色物体。对照窗口和摄像头的取帧入口，在阶段六的图上圈出它们共用的合成与预览部分。缺摄像头时保留窗口实测结果。
+
+<a id="stage-9"></a>
+
+## 13. 阶段九：OpenCV 与人脸检测基础
+
+### 本阶段先补什么
+
+OpenCV 从零开始，以静态图学习，不要求先获得摄像头权限或安装 CUDA。
+
+### 目标与阅读顺序
+
+1. 依次学习 `cv::Mat` 的通道、步长、共享与深拷贝，完成一次可观察的图像变换。
+2. 再学 YuNet 的模型输入、检测框与关键点，核对输入缩放后坐标怎样还原。
+
+### 练习与验收
+
+- [ ] 用一张 2×2 彩图分别做一次 `cv::Mat` 赋值和一次 `clone()`。只改赋值所得图像的一个像素，先预测再读回原图、赋值结果和克隆副本同一位置的像素值。
+- [ ] 在 320×320 输入图上，取左上角为 (80, 60)、宽高为 100×120 的检测框和位于 (110, 100) 的眼部关键点。换算到 640×480 原图，按 [FaceTracker](../VFX/FaceTracker.cpp) 的换算核对位置与框大小。有模型时各跑一张单人照和一张纯色图，观察是否进入推理、返回几行检测结果。缺权重时完成坐标练习，并标出模型未加载或图像为空时的返回位置。
+
+<a id="stage-10"></a>
+
+## 14. 阶段十：摄像头特效接入与 CUDA 独立实验
+
+### 本阶段先补什么
+
+先把阶段九的静态图处理接到阶段八的摄像头路径，观察特效开关、处理次序及检测结果复用。随后复用阶段五的像素、行距和纹理知识，从零学习 CUDA。
+
+### 目标与阅读顺序
+
+1. 从[摄像头回调](../Core/CameraCapture.cpp)追到[特效系统](../VFX/VideoEffectSystem.cpp)，比较普通滤镜开关前后的处理。界面上的“原图”只关闭滤镜节点，摄像头是否走 GPU 直通路径以采集回调实际进入的分支为准。
+2. 在 [FaceTracker](../VFX/FaceTracker.cpp) 中找出加载模型和提取人脸关键点的位置，再到 [StickerEffect](../VFX/StickerEffect.cpp) 看贴纸怎样根据双眼关键点确定摆放位置和旋转角度。
+3. **CUDA 环境与基础。** 后续讲义要写清如何核对显卡和驱动、安装 CUDA Toolkit 并验证 `nvcc`。仓库的提亮练习用 CUDA 工具链和独立入口运行。配置启用了 CUDA 的 OpenCV 后，用 `GpuMat` 上传并下载同一张图，核对像素，单独记录这项结果。若 OpenCV 配置受阻，仍可先做提亮练习。沿用阶段九的静态图，讲清主机与设备内存、核函数、线程块与网格，以及一行像素在显存中的字节跨度（pitch）。
+4. **项目中的 CUDA 实验。** 先读[提亮与 NV12 转换核函数](../Cuda/CudaKernels.cu)，跟一个线程找到它处理的像素，再看哪些线程写入 Y、哪些写入 UV。对照 [D3D11 互操作代码](../Cuda/CudaAccelerator.cpp) 和 [CMake 构建范围](../CMakeLists.txt)，标出纹理注册、映射、解除映射的位置。当前纹理处理函数里的核函数调用仍是注释，默认主程序也未编译这份 `.cu` 文件。
+
+### 练习与验收
+
+- [ ] 让阶段八的摄像头对准同一彩色物体，保持其他特效设置不变，只切换“原图”和“黑白”。对照两次预览的颜色，找到执行颜色转换的位置。
+- [ ] 关闭黑白滤镜，在同一摄像头画面上选一张贴纸，正对镜头再转头。在 `StickerEffect::process` 核对贴纸图像是否加载、是否有人脸关键点，对照贴纸是否跟随。缺权重或贴纸时记下缺在哪一步。缺摄像头时用阶段九的彩图核对滤镜，把摄像头接入与贴纸跟随留待实测。
+- [ ] 用一张 2×2 的 BGRA 小图预测普通像素和接近满亮度的像素提亮后的四个通道值。有兼容设备时，用后续讲义提供的独立入口运行仓库的提亮核函数，逐像素核对 CPU 与 GPU 的输出。测性能时改用同一张 1280×720 的 BGRA 图像，每次从相同的原图开始。CPU 和 GPU 各自预热后重复测量，记录 CPU 处理、核函数执行和 GPU 全程（含上传、下载与同步）三项耗时的中位数，用 CPU 处理时间和 GPU 全程时间判断这张图是否处理得更快。缺少设备时完成像素推演和调用路径核对，运行结果与性能留待实测。
+
+<a id="stage-11"></a>
+
+## 15. 阶段十一：音频处理与本地录制
+
+### 本阶段先补什么
+
+复用已有 WASAPI、PCM 和 FFmpeg 经验。在两路声音交汇时补来源标识与混音，在编码输出处补时间基换算。
+
+使用隔离的测试程序目录和获准的测试房间。启动前在程序旁的 `config.json` 设置 `recording.enable=true`、`recording.keepFile=true`、`streaming.enable=false`，核对本机可用的编码器和输出路径。保存录制设置窗口会重新开启推流，开始短录前以 `LiveController::startLiveProcess` 读到的配置为准。停止后客户端仍可能发起上传。[配置读取](../UI/Utils/AppConfig.cpp) · [设置窗口](../Record/RecordSettingsDialog.cpp)
+
+### 目标与阅读顺序
+
+1. 从 [WasapiCapturer](../Core/WasapiCapturer.cpp) 经 [LiveController](../UI/Live/LiveController.cpp) 跟到 [RecordController](../Record/RecordController.h)，核对麦克风和回环音频实际传入的来源标识。
+2. 将音频与阶段六的 NV12 输入一起追入 [FFmpegRecorder](../Record/FFmpegRecorder.cpp)，在[编码与封装模块](../Record/FFmpegModules.h)中找出文件输出和收尾位置。
+
+后续讲义要用麦克风口令和系统测试音讲清**混音器如何按来源处理 PCM**。先说明混音器如何按收到的 `sourceId` 选择开关、重采样器和缓冲队列，再说明启用的来源怎样统一采样率与声道布局，按编码器需要的样本数取数、按音量叠加。当前转发代码把麦克风和系统回环都标为 `AUDIO_SOURCE_SYSTEM`。下面的双路跟踪记录和三组录像留给阶段十四作改前对照。
+
+### 阅读重点
+
+电平变化能证明哪一步？编码帧与封装包的时间单位在哪里确定？停止输入后谁还需要写数据？
+
+### 练习与验收
+
+把阶段八的记事本窗口重新加入场景。三组都用耳机播放同一段系统测试音，并对麦克风读出同一句口令。每组在 `realStartLive()` 调用 `startTask(config)` 前记下 `mixMicrophone` 和 `mixSystemAudio`。当前设置窗口未将这两个值传回全局配置，可在开录前用 Debug 断点调节局部 `config`。录制中用只输出记录的跟踪点，让录像连续录完。
+
+三组短录都要对照混音开关和实际回放。为分散调试操作，第一组顺带检查 NV12 帧，第二组检查视频包的时间戳。两项视频检查均可移到其他可运行的短录。
+
+- [ ] **只混入麦克风。** 在 `handleYuvFrame` 记下一帧的宽、高和 NV12 字节数，核对阶段六的预期。
+- [ ] **只混入系统声。** 选一个显示时间戳（PTS）有效且非零的视频包，在 `FileMuxer::writePacket` 的 `av_packet_rescale_ts` 调用前后各记下该包的 PTS 和对应时间基。分别换算成秒，核对两者在舍入精度内表示同一时刻。
+- [ ] **两路都混入。** 改一次窗口文字，同时读出口令。在采集器信号交接处给麦克风、系统回环各取一个样本，分别核对同一份 PCM 到达 `pushAudioData()` 时的 `sourceId`。用这一次跟踪解释来源标识，用三组回放判断开关实际混入了哪些声音。某组声音异常时，再针对该组跟踪来源。
+
+每组停录后，先按“改前＋组名”复制成片，再开始下一组，以免覆盖默认的 `output.mp4`。把副本从头播到片尾，将听到的声音和该组的开关配置记在一起，双路组再核对文字变化。结合这些结果说明电平、录制器入口和成片各能证明什么。文件无法播放时，沿输入、编码、封装标出最后确认的一步。
+
+若只能做单路短录，记下该来源的入口标识，留给阶段十四。缺录制入口时，用讲义的样例包做时间戳换算，注明为纸面推演。
+
+<a id="stage-12"></a>
+
+## 16. 阶段十二：云端业务、直播推流与拥塞处理
+
+### 本阶段先补什么
+
+复用阶段一的 HTTP 与前项 RTMP 基础。在读发送队列时补自适应码率和丢弃策略。先用固定队列长度推演分支，网络实测复用已有的受控接收端。
+
+### 目标与阅读顺序
+
+1. 用[阶段四](#stage-4)留下的测试场景，从 [ResourceService](../Net/Http/ResourceService.cpp) 跟到 [SceneViewController](../UI/Screen/SceneViewController.cpp) 和 [Scene::loadWithPreference](../UI/Screen/Scene.cpp)。区分共享布局与个人源偏好，查明本次重新加载实际用了哪份数据，不预设启动时会读回本地 JSON。
+2. 对照 [LiveService](../Model/LiveService.cpp) 和[直播控制器](../UI/Live/LiveController.cpp)，追一次房间详情请求。再从[录制器](../Record/FFmpegRecorder.cpp)的编码包分发追到发送线程，核对[自适应策略](../Record/AdaptiveStreamController.cpp)使用了哪些观测量。
+
+### 核心链路
+
+业务侧：选择房间 → 取得详情与推流目标 → 更新房间状态。媒体侧：编码包 → 发送队列 → 网络封装与发送 → 独立播放器。两条链分别取证。
+
+### 练习与验收
+
+- [ ] 待阶段四的测试场景同步到云端后，重启客户端并选择该场景。确认本次收到了场景详情，且 `Scene::loadWithPreference` 成功应用了布局。按阶段四保存的两个 `itemUuid` 找回图层，核对下层的位置、两层的上下顺序和各自的源标识。加载时可能重新编号 `zOrder`，层级以两层的相对顺序验收。说明本次源选择是否受个人偏好影响。若只是切回已加载的场景，记为“内存切换”。缺少云端详情或布局恢复证据时，云端恢复记为“待验证”。
+- [ ] 复用阶段十一的录像作为本地对照。有测试房间和受控接收端时，启用推流（`streaming.enable=true`）。取得房间详情后，在开始发送前核对实际生效的推流目标均指向获准的测试接收端。推流开始后更改同一场景的窗口文字，核对接收端是否收到这路发布、独立播放器是否出现新文字。若有一步失败，记下最后成功的一步和下一处要查的记录。
+- [ ] 假设推流已启用、发送器和编码器均已创建，把队列长度 20、21、31 分别代入 `FFmpegRecorder::checkNetworkHealth`，核对每组是否尝试降码率或丢包，以及实际降码率还需要什么条件。沿用阶段十一“先换算成秒再比较”的方法，在 `processVideo` 找出累计音频样本数和视频帧计数各怎样换算成秒，指出哪个时间差会触发同步丢帧。两种判断都可离线推演，吞吐或延迟改善须有实测才能判断。
+
+<a id="stage-13"></a>
+
+## 17. 阶段十三：旁路、停机与主链联调
+
+### 开始前确认
+
+复用阶段四的测试场景 A，再选一个预览外观明显不同的测试场景 B。只有一个场景时，切换留待实测，仍可用 A 完成停录检查。图片加载练习只需阶段六的一张测试图片，可单独完成。
+
+### 目标与阅读顺序
+
+1. 从 [ScreenWindow](../UI/Screen/ScreenWindow.cpp) 追到 [CanvasView](../UI/Screen/CanvasView.cpp)，看切换场景时如何给本轮预览分配编号（`generation`），以及画布如何用它识别上一次预览留下的帧。
+2. 从 [LiveController](../UI/Live/LiveController.cpp) 的停止入口，核对录制线程、采音、状态轮询、[AI 采样旁路](../UI/Live/AIDataBridge.cpp)与延迟回调。区分采样上传和本机人脸特效。
+
+### 一轮主线操作
+
+先在编辑器从 A 切到 B，核对新画面。本地短录前恢复阶段十一的配置，确认本次启动读取到 `recording.enable=true`、`streaming.enable=false`，再录制、停止并回看。网络部分沿用阶段十二的发布与播放记录。最后单独做一次图片加载失败与恢复的对照。
+
+### 记录和完成标准
+
+- [ ] **切场景。** 从 A 切到 B，记下切换前后的预览编号，确认画布已显示 B。用 A 的帧编号和 B 的当前预览编号代入 `CanvasView::updateBackgroundImage` 的判断条件，指出 A 的旧帧此时到达会在哪里被丢弃。分别记录实际看到的画面和推演出的结果。
+- [ ] **停录与 AI 采样。** 停录前记下状态轮询定时器 `m_statusPollTimer->isActive()` 的值，并在 `handleYuvFrame` 确认本次有无 AI 采样对象。按一次停止，再读定时器状态，确认录制器已停、片尾可回放。定时器从活动变为停止，记为“已停止”。前后都未活动时，核对本次启动条件，确认未启动就如实记录。停录后仍活动则记为异常。
+  若本次启用了 AI，沿 `liveStateChanged(false)` 经 `ScreenWindow` 追到 `enableAIAnalysis(false, …)`，确认 `AIDataBridge::stop` 等待采样线程退出。若 AI 未启用，标为“仅源码核对”。另在 `LiveController::stopLive` 标出安排延迟上传录像的位置。
+- [ ] **图片加载失败与恢复。** 在本地小练习中让 [ImageFileSource::loadFile](../Core/ImageFileSource.cpp) 依次读取有效图片、一个不存在的副本路径、恢复到该路径的图片副本。用三个返回值和失败那次的日志核对“成功 → 失败 → 恢复”。不用等待设备掉线或网络故障。
+- [ ] 按第 3.3 节把本轮结果补到已有记录中。给阶段十四留好版本、素材、配置，以及阶段十一实际取得的来源标识和录像副本。标明哪一路还缺标识、哪一组还缺回放。
+
+<a id="stage-14"></a>
+
+## 18. 阶段十四：修正录制时的音频来源标识
+
+### 本阶段要解决什么
+
+**任务：让录制器分得清麦克风和系统回环。** 当前 [LiveController](../UI/Live/LiveController.cpp) 把两个采集器的音频信号接到同一个槽，[RecordController::addAudioData](../Record/RecordController.h) 转交时固定使用 `AUDIO_SOURCE_SYSTEM`。因此麦克风数据即使到了录制器，也会被当作系统声。阶段十一是**查清现状**，本阶段是**改正标识，并对比改前与改后**。不以某台机器一定出现“无声”作为复现条件。
+
+### 执行顺序
+
+1. **先留下改前记录。** 逐路核对阶段十一留下的“采集器 → 录制器收到的 `sourceId`”。已有记录直接复用，有真机条件时只补缺项。缺设备或进不了录制页时，用后续讲义提供的本地练习入口，从对应采集器的信号发出一段合成 PCM，沿项目原有转发链观察 [FFmpegRecorder::pushAudioData](../Record/FFmpegRecorder.cpp) 收到的标识。两路都缺时分别运行。保存合成输入和观测结果，再动手修改。
+2. **只改转发链。** 在仍能区分两个采集器的位置附上来源，让标识随 PCM 数据一路传到录制器。沿用 [RecorderConfig](../Record/RecorderConfig.h) 中已有的 MIC、SYSTEM 常量；保留现有电平通知和 AI 旁路，不改采集方式、混音算法、界面或推流服务。
+3. **重新构建，按改前使用的输入复测。**
+
+   - **合成 PCM。** 从第 1 步的同一入口重放保存的 PCM，对照同一来源在改前、改后到达录制器时的标识。
+   - **真机短录。** 沿用[阶段十一](#stage-11)的场景、测试音、口令和音量，关闭推流，只切换混音开关。双路组各跟踪一份 PCM，核对麦克风的标识为 `AUDIO_SOURCE_MIC`、系统回环为 `AUDIO_SOURCE_SYSTEM`。若只能录单路，就核对能录的那一路。每组保留配置和“改后＋组名”录像，与同组的改前回放和下表预期对照。已有标识记录的单路组在回放异常时再补查入口。
+
+| 录制设置 | 改后回放预期 |
+| --- | --- |
+| 只混入麦克风 | 只听到麦克风口令 |
+| 只混入系统声 | 只听到系统测试音 |
+| 两路都混入 | 同一段录像中能辨认口令和测试音，片尾可正常播放 |
+
+录制开关控制的是**是否混入**。某路关闭后，仍可能在录制器入口观察到它的回调，是否混入成片以该组回放为准。
+
+### 完成标准
+
+- [ ] 改动能构建。用同一来源在改前、改后到达录制器时的标识，配合代码差异讲清标识原来在哪里丢失、改动怎样保留它。注明输入是设备实际采集的 PCM 还是本地合成的 PCM。
+- [ ] 已完成真机短录的组，各留一份开关配置和回放结果。三组齐全时，结合两组单路对照和双路录像说明哪些声音实际混入成片。若回放异常，记下该组补查的入口标识和实际听到的声音。
+- [ ] 使用合成 PCM 的来源，用同一输入的两次记录说明转发结果。对尚未完成真机回放的组记下所缺条件，成片混音效果标为“待验证”。
