@@ -43,12 +43,6 @@ endforeach()
 set(PROJECT_SOURCES ${PROJECT_ROOT_SOURCES} ${PROJECT_MODULE_SOURCES}
     res.qrc img.qrc)
 add_executable(CourseStudio WIN32 ${PROJECT_SOURCES})
-if(FFMPEG_RUNTIME_DLLS)
-    add_custom_command(TARGET CourseStudio POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            ${FFMPEG_RUNTIME_DLLS} "$<TARGET_FILE_DIR:CourseStudio>"
-        VERBATIM)
-endif()
 set_target_properties(CourseStudio PROPERTIES
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED ON
@@ -69,6 +63,38 @@ target_link_libraries(CourseStudio PRIVATE
     ${OpenCV_LIBS} ${FFMPEG_LIBRARIES}
     dbghelp d3d11 dxgi d3dcompiler user32 windowsapp
     mmdevapi ole32)
+
+# Qt WebEngine also needs its helper process, resources and platform plugins.
+get_target_property(qt_core_type Qt6::Core TYPE)
+if(qt_core_type STREQUAL "SHARED_LIBRARY")
+    if(TARGET Qt6::windeployqt)
+        add_custom_command(TARGET CourseStudio POST_BUILD
+            COMMAND Qt6::windeployqt --no-compiler-runtime --verbose 0
+                "$<TARGET_FILE:CourseStudio>"
+            VERBATIM)
+    else()
+        message(WARNING "windeployqt is unavailable. Provide the Qt runtime and plugins separately.")
+    endif()
+endif()
+
+# OpenCV_DIR can point to the package root or a toolchain-specific lib folder.
+# Use the imported targets to select the DLLs for the active configuration.
+set(runtime_dlls ${FFMPEG_RUNTIME_DLLS})
+foreach(module IN LISTS OpenCV_LIBS)
+    if(TARGET "${module}")
+        get_target_property(module_type "${module}" TYPE)
+        if(module_type STREQUAL "SHARED_LIBRARY")
+            list(APPEND runtime_dlls "$<TARGET_FILE:${module}>")
+        endif()
+    endif()
+endforeach()
+if(runtime_dlls)
+    # Several modules can map to opencv_world. Copy our FFmpeg after Qt deployment.
+    add_custom_command(TARGET CourseStudio POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<REMOVE_DUPLICATES:${runtime_dlls}>" "$<TARGET_FILE_DIR:CourseStudio>"
+        COMMAND_EXPAND_LISTS VERBATIM)
+endif()
 
 if(MSVC)
     target_compile_options(CourseStudio PRIVATE /permissive-)
