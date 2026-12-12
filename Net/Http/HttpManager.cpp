@@ -68,7 +68,8 @@ void appendLog(QString const& text)
     }
 }
 
-void HttpManager::handleReply(QNetworkReply* reply, QString const& originalUrl)
+void HttpManager::handleReply(QNetworkReply* reply, QString const& originalUrl,
+                              UploadCompletion completion)
 {
     connect(reply, &QNetworkReply::finished, this, [=]() {
         QJsonObject responseObj;
@@ -138,6 +139,8 @@ void HttpManager::handleReply(QNetworkReply* reply, QString const& originalUrl)
         logEntry += "========================================\n";
         appendLog(logEntry);  // Write to file
 
+        if (completion)
+            completion(success, responseObj);
         emit apiResponse(originalUrl, success, responseObj, errorMsg);
         emit requestFinished(success, responseObj, errorMsg);
         reply->deleteLater();
@@ -261,7 +264,8 @@ void HttpManager::del(QString const& url, QVariantMap const& params)
 // Upload (Multipart/Form-Data) - 调试增强版
 void HttpManager::upload(QString const& url,
                          QString const& filePath,
-                         QMap<QString, QString> const& params)
+                         QMap<QString, QString> const& params,
+                         UploadCompletion completion)
 {
     QHttpMultiPart* multiPart = new QHttpMultiPart(QHttpMultiPart::FormDataType);
 
@@ -291,6 +295,8 @@ void HttpManager::upload(QString const& url,
         delete file;
         delete multiPart;
         qDebug() << "Error: File open failed:" << filePath;
+        if (completion)
+            completion(false, {});
         emit apiResponse(url, false, {}, "File open failed: " + filePath);
         return;
     }
@@ -330,7 +336,8 @@ void HttpManager::upload(QString const& url,
     multiPart->setParent(reply);
 
     connect(reply, &QNetworkReply::uploadProgress, this, &HttpManager::uploadProgress);
-    handleReply(reply, url);
+    connect(reply, &QNetworkReply::finished, file, &QFile::close);
+    handleReply(reply, url, std::move(completion));
 }
 
 void HttpManager::upload(QString const& url,

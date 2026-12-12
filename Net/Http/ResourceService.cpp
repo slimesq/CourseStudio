@@ -440,7 +440,8 @@ void ResourceService::updateLayoutPreference(long long layoutId, QString const& 
     HttpManager::instance()->post(url, json);
 }
 
-void ResourceService::uploadLiveRecord(QString const& filePath, long long roomId, int mediaType)
+void ResourceService::uploadLiveRecord(QString const& filePath, long long roomId, int mediaType,
+                                       std::function<void(bool)> completion)
 {
     // 文档要求 roomId 和 mediaType 是 Query 参数
     QString baseUrl = ApiConfig::instance().getUrl("LIVE_RECORD_UPLOAD");
@@ -450,8 +451,15 @@ void ResourceService::uploadLiveRecord(QString const& filePath, long long roomId
         urlWithQuery += QString("&mediaType=%1").arg(mediaType);
     }
 
-    // 上传时 body 不需要额外参数，传空 Map
-    HttpManager::instance()->upload(urlWithQuery, filePath, {});
+    // 回调只属于本次请求。未明确收到成功响应时保留本地文件。
+    HttpManager::instance()->upload(urlWithQuery, filePath, {},
+        [completion](bool ok, QJsonObject const& response) {
+            if (!completion)
+                return;
+            const bool accepted = !response.contains("code") || response["code"].toInt(-1) == 0;
+            const auto url = response["data"].toObject()["url"].toString();
+            completion(ok && accepted && !url.trimmed().isEmpty());
+        });
 }
 
 void ResourceService::uploadLiveFile(QString const& filePath, long long roomId, int mediaType)

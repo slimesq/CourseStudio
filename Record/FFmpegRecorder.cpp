@@ -7,6 +7,7 @@
 #include <algorithm>
 #include "DX11Context.h"
 #include <QFileInfo>
+#include <QScopeGuard>
 
 // 辅助日志宏
 #define LOG_REC(msg) qDebug() << "[RECORDER] " << msg
@@ -17,7 +18,6 @@ FFmpegRecorder::FFmpegRecorder(QObject* parent) : QThread(parent)
 {
     m_isRecording = false;
     m_softStopRequested = false;
-    this->moveToThread(this);
     initNetwork();
 }
 
@@ -76,7 +76,7 @@ void FFmpegRecorder::setSavePath(QString const& path)
 
 bool FFmpegRecorder::startRecord(RecorderConfig const& config)
 {
-    if (m_isRecording)
+    if (m_isRecording || isRunning())
         return false;
 
     m_currentSplitIndex = 0;
@@ -90,14 +90,28 @@ bool FFmpegRecorder::startRecord(RecorderConfig const& config)
         qInfo() << "[RECORDER] Auto-detected D3D11 Device from Context.";
     }
 
+    QMutexLocker lock(&m_configMutex);
+    m_completedFiles.clear();
     m_config = config;
     if (!m_nextSavePath.isEmpty())
     {
         m_config.recording.pathOrUrl = m_nextSavePath;
         m_nextSavePath.clear();
     }
-    m_isRecording = true;
-    m_softStopRequested = false;
+    // 接收第一批 PCM 前就初始化混音器，编码器启动期间的数据也能入队。
+    m_audioDSP = std::make_unique<AudioDSP>();
+    m_audioDSP->init(m_config);
+    m_audioDSP->setSourceEnabled(AUDIO_SOURCE_MIC, m_config.mixMicrophone);
+    m_audioDSP->setSourceEnabled(AUDIO_SOURCE_SYSTEM, m_config.mixSystemAudio);
+    m_audioDSP->setSourceVolume(AUDIO_SOURCE_MIC, m_config.audio.micVolume);
+    m_audioDSP->setSourceVolume(AUDIO_SOURCE_SYSTEM, m_config.audio.sysVolume);
+    {
+        QMutexLocker videoLock(&m_videoMutex);
+        m_videoQueue.clear();
+        m_softStopRequested = false;
+        m_isRecording = true;
+    }
+    lock.unlock();
 
     m_videoPtsCounter = 0;
     m_totalAudioSamples = 0;
@@ -105,25 +119,15 @@ bool FFmpegRecorder::startRecord(RecorderConfig const& config)
     m_droppedFrames = 0;
     m_duplicatedFrames = 0;
 
-    int w = m_config.base.outputResolution.width();
-    int h = m_config.base.outputResolution.height();
-    int bitrate = m_config.streaming.bitrateKbps;
-
-    qInfo() << "[REC_START] Resolution:" << w << "x" << h << " Bitrate:" << bitrate << "kbps";
-
-    // [Fix] 初始码率设置：如果推流开启，用推流码率；否则用录制码率
-    int initialBitrate = 0;
-    if (m_config.streaming.enable)
-        initialBitrate = m_config.streaming.bitrateKbps * 1000;
-    else
-        initialBitrate = m_config.recording.bitrateKbps * 1000;
-    m_currentBitrate = initialBitrate;
+    const auto& output = m_config.streaming.enable ? m_config.streaming : m_config.recording;
+    m_currentBitrate = output.bitrateKbps * 1000;
+    qInfo() << "[REC_START] Resolution:" << m_config.base.outputResolution
+            << " Bitrate:" << output.bitrateKbps << "kbps";
 
     m_lastStatsTime = QDateTime::currentMSecsSinceEpoch();
     m_lastBytesSent = 0;
     m_lastFrameCount = 0;
 
-    m_videoQueue.clear();
     start();
     emit stateChanged(RecorderState::Recording);
     return true;
@@ -131,23 +135,18 @@ bool FFmpegRecorder::startRecord(RecorderConfig const& config)
 
 void FFmpegRecorder::stopRecord()
 {
-    if (!m_isRecording)
-        return;
-    m_softStopRequested = true;
-
-    if (this->isRunning())
     {
-        // Wait up to 2 seconds for soft stop, then force terminate (or just wait)
-        if (!this->wait(2000))
-        {
-            qWarning() << "[RECORDER] Thread did not stop in time, forcing wait...";
-            this->wait();
-        }
+        QMutexLocker lock(&m_configMutex);
+        m_softStopRequested = true;
     }
+    if (isRunning() && QThread::currentThread() != this)
+        wait();
+}
 
-    // Ensure flags are reset
-    m_isRecording = false;
-    m_softStopRequested = false;
+QStringList FFmpegRecorder::completedFiles()
+{
+    QMutexLocker lock(&m_configMutex);
+    return m_completedFiles;
 }
 
 qint64 FFmpegRecorder::getRecordingDuration() const
@@ -196,7 +195,8 @@ void FFmpegRecorder::pushAudioData(int sourceId,
                                    int sampleRate,
                                    int channels)
 {
-    if (!m_isRecording || !m_audioDSP)
+    QMutexLocker lock(&m_configMutex);
+    if (!m_isRecording || m_softStopRequested || !m_audioDSP)
         return;
     m_audioDSP->pushData(sourceId, data, sampleRate, channels);
 }
@@ -241,24 +241,26 @@ void FFmpegRecorder::cleanUp()
     }
 
     m_stagingTexture.Reset();
-    m_d3dContext.Reset();
-    m_d3dDevice.Reset();
 }
 
 void FFmpegRecorder::run()
 {
-    // =======================================================
-    // [阶段 1] 初始化自适应控制器 & 强制低延迟配置
-    // =======================================================
-    if (m_adaptiveCtrl)
-    {
-        delete m_adaptiveCtrl;
-        m_adaptiveCtrl = nullptr;
-    }
-    m_adaptiveCtrl = new AdaptiveStreamController(this);
-    // 设定码率范围：500kbps ~ 4000kbps，基准帧率 30fps (或从 config 读取)
+    // 无论初始化失败还是正常结束，都在工作线程销毁本次录制的资源。
+    const auto cleanup = qScopeGuard([this] {
+        {
+            QMutexLocker lock(&m_configMutex);
+            m_isRecording = false;
+            cleanUp();
+        }
+        emit stateChanged(RecorderState::Stopped);
+    });
+
     int baseFps = m_config.base.fps > 0 ? m_config.base.fps : 30;
-    m_adaptiveCtrl->setConstraints(500000, 4000000, baseFps);
+    AdaptiveStreamController adaptive;
+    int frameIdx = 0;
+    if (m_config.streaming.enable)
+        adaptive.setConstraints(500000, qMax(500000, m_config.streaming.bitrateKbps * 1000),
+                                baseFps);
 
     // 强制低延迟参数 (仅在推流时生效)
     TranscodeConfig const* activeTranscodeConf = &m_config.recording;
@@ -266,7 +268,6 @@ void FFmpegRecorder::run()
     {
         m_config.streaming.tune = "zerolatency";
         m_config.streaming.profile = "baseline";
-        m_config.streaming.preset = "superfast";
         m_config.streaming.gop = baseFps;  // 1秒GOP
         m_config.streaming.max_b_frames = 0;
         activeTranscodeConf = &m_config.streaming;
@@ -280,7 +281,6 @@ void FFmpegRecorder::run()
     if (!m_vEncoder->init(m_config.base, *activeTranscodeConf, m_d3dDevice.Get()))
     {
         emit errorOccurred("Video Encoder Init Failed");
-        emit stateChanged(RecorderState::Stopped);
         return;
     }
 
@@ -288,7 +288,6 @@ void FFmpegRecorder::run()
     if (!m_aEncoder->init(m_config.audio))
     {
         emit errorOccurred("Audio Encoder Init Failed");
-        emit stateChanged(RecorderState::Stopped);
         return;
     }
 
@@ -297,12 +296,15 @@ void FFmpegRecorder::run()
     // =======================================================
     std::vector<std::shared_ptr<BaseMuxer>> muxers;
 
+    std::shared_ptr<FileMuxer> fileMuxer;
     // 1. 本地录制
     if (m_config.recording.enable && !m_config.recording.pathOrUrl.isEmpty())
     {
-        auto muxer = std::make_shared<FileMuxer>();
-        if (muxer->init(m_config.recording.pathOrUrl, m_config))
-            muxers.push_back(muxer);
+        fileMuxer = std::make_shared<FileMuxer>();
+        if (fileMuxer->init(m_config.recording.pathOrUrl, m_config))
+            muxers.push_back(fileMuxer);
+        else
+            emit errorOccurred("无法打开本地录像文件");
     }
 
     // 2. 网络推流 (去重)
@@ -362,38 +364,20 @@ void FFmpegRecorder::run()
         }
     }
 
-    // 空跑保护
+    // 只向已成功写入文件头的输出端分发编码包。
+    std::erase_if(muxers, [this](auto const& muxer) {
+        muxer->setStreams(muxer->addStream(m_vEncoder->getContext()),
+                          muxer->addStream(m_aEncoder->getContext()));
+        if (muxer->writeHeader())
+            return false;
+        emit errorOccurred("无法写入音视频文件头");
+        return true;
+    });
     if (muxers.empty())
     {
         emit errorOccurred("No Valid Output Targets (Stream or Record)");
-        emit stateChanged(RecorderState::Stopped);
         return;
     }
-
-    // 写头信息
-    for (auto& muxer : muxers)
-    {
-        muxer->setStreams(muxer->addStream(m_vEncoder->getContext()),
-                          muxer->addStream(m_aEncoder->getContext()));
-        if (avformat_write_header(muxer->getContext(), nullptr) < 0)
-        {
-            LOG_REC("Warning: Failed to write header for muxer.");
-        }
-    }
-
-    // =======================================================
-    // [阶段 4] 启动发送器与音频DSP
-    // =======================================================
-    m_sender = std::make_unique<StreamSender>();
-    m_sender->setMuxers(muxers);
-    m_sender->start();
-
-    m_audioDSP = std::make_unique<AudioDSP>();
-    m_audioDSP->init(m_config);
-    m_audioDSP->setSourceEnabled(AUDIO_SOURCE_MIC, m_config.mixMicrophone);
-    m_audioDSP->setSourceEnabled(AUDIO_SOURCE_SYSTEM, m_config.mixSystemAudio);
-    m_audioDSP->setSourceVolume(AUDIO_SOURCE_MIC, m_config.audio.micVolume);
-    m_audioDSP->setSourceVolume(AUDIO_SOURCE_SYSTEM, m_config.audio.sysVolume);
 
     m_mixBufferSize = m_config.audio.sampleRate * 2;
     m_mixL = new float[m_mixBufferSize];
@@ -404,16 +388,22 @@ void FFmpegRecorder::run()
     m_aFrame->format = m_aEncoder->getContext()->sample_fmt;
     av_channel_layout_copy(&m_aFrame->ch_layout, &m_aEncoder->getContext()->ch_layout);
     m_aFrame->sample_rate = m_aEncoder->getContext()->sample_rate;
-    av_frame_get_buffer(m_aFrame, 0);
+    if (av_frame_get_buffer(m_aFrame, 0) < 0)
+    {
+        emit errorOccurred("无法分配音频帧");
+        return;
+    }
 
-    m_audioDSP->clean();
+    m_sender = std::make_unique<StreamSender>();
+    m_sender->setMuxers(muxers);
+    m_sender->start();
     LOG_REC("Started.");
 
     // =======================================================
     // [阶段 5] 主循环 (集成自适应控制)
     // =======================================================
 
-    m_frameIdx = 0;  // 重置帧计数
+    m_healthCheckCounter = 0;
 
     while (true)
     {
@@ -449,73 +439,34 @@ void FFmpegRecorder::run()
         // 4. 处理逻辑 (含丢帧控制)
         if (hasFrame)
         {
-            // [New] 获取当前自适应策略
-            StreamConfig strategy = m_adaptiveCtrl->getCurrentConfig();
-
-            // [New] 动态调整码率
-            AVCodecContext* vCtx = m_vEncoder->getContext();
-            if (vCtx && abs((int)vCtx->bit_rate - strategy.targetBitrate) > 50000)
+            if (!m_config.streaming.enable)
             {
-                vCtx->bit_rate = strategy.targetBitrate;
-                vCtx->rc_max_rate = strategy.targetBitrate;
-                vCtx->rc_buffer_size = strategy.targetBitrate / 8;
-                LOG_REC("[Adaptive] Adjust Bitrate -> " << strategy.targetBitrate / 1000
-                                                        << "kbps | Buf: " << vCtx->rc_buffer_size);
-            }
-
-            // [New] 丢帧判断
-            bool shouldDrop = false;
-            m_frameIdx++;
-
-            // 根据网络质量丢帧
-            if (strategy.quality == NetworkQuality::Poor)
-            {
-                if (m_frameIdx % 3 == 0)
-                    shouldDrop = true;  // 30 -> 20 fps
-            }
-            else if (strategy.quality == NetworkQuality::Critical)
-            {
-                if (m_frameIdx % 2 == 0)
-                    shouldDrop = true;  // 30 -> 15 fps
-            }
-
-            if (shouldDrop)
-            {
-                // [丢帧]：直接丢弃视频帧，不调用 processVideo
-                // 但必须继续往下走，去调用 processAudio，保证音频不中断！
-                // LOG_REC("[Adaptive] Dropped Frame " << m_frameIdx);
+                // 纯本地录制只使用用户配置和音画同步策略。
+                processVideo(vFrame);
             }
             else
             {
-                // [正常]：处理视频 (编码+入队发送)
+                const auto strategy = adaptive.getCurrentConfig();
+                auto* vCtx = m_vEncoder->getContext();
+                if (std::abs(vCtx->bit_rate - strategy.targetBitrate) > 50000)
+                {
+                    vCtx->bit_rate = strategy.targetBitrate;
+                    vCtx->rc_max_rate = strategy.targetBitrate;
+                    vCtx->rc_buffer_size = strategy.targetBitrate / 8;
+                }
 
-                // 1. 准备统计数据
-                QElapsedTimer netTimer;
-                netTimer.start();  // 开始计时
-
-                // 2. 计算真实时间戳 (PTS)
-                // [关键] 使用 m_elapsedTimer (真实时间) 修正时间戳
-                // 将这个时间写入 vFrame.debug_arrival_time，
-                // 并在 VideoEncoder 内部或 processVideo 中使用它来设置 PTS
-                qint64 nowUs = m_elapsedTimer.nsecsElapsed() / 1000;  // 微秒
-                vFrame.debug_arrival_time = nowUs;
-
-                // 3. 执行视频处理
-                // [Fix] 解决编译错误 C2664:
-                // 不直接调用 m_vEncoder->encode(vFrame)，而是调用 processVideo
-                // processVideo 内部负责将 VideoFrameData 转换为 AVFrame* 并处理编码和发送
-                processVideo(vFrame);
-
-                // 4. 上报统计数据 (用于自适应流控)
-                // 注意：如果 StreamSender 的队列满了（网络拥塞），processVideo 会阻塞，
-                // 此时 netTimer 能捕获到长耗时，从而触发 AdaptiveStreamController 降码率
-                qint64 duration = netTimer.elapsed();
-
-                // 估算本帧大小 (用于带宽统计，因为无法从 processVideo 获取确切大小)
-                // 估算公式：目标码率(bps) / 8 / FPS
-                int estimatedBytes = (m_adaptiveCtrl->getCurrentConfig().targetBitrate) / 8 / 30;
-
-                m_adaptiveCtrl->reportSentStats(estimatedBytes, duration, 0);
+                ++frameIdx;
+                const bool drop =
+                    (strategy.quality == NetworkQuality::Poor && frameIdx % 3 == 0) ||
+                    (strategy.quality == NetworkQuality::Critical && frameIdx % 2 == 0);
+                if (!drop)
+                {
+                    QElapsedTimer timer;
+                    timer.start();
+                    processVideo(vFrame);
+                    adaptive.reportSentStats(strategy.targetBitrate / 8 / baseFps,
+                                             timer.elapsed(), m_sender->getQueueSize());
+                }
             }
 
             // 无论视频是否被丢弃，音频都要处理！
@@ -534,7 +485,17 @@ void FFmpegRecorder::run()
     // [阶段 6] 停止与清理 (保持原有逻辑)
     // =======================================================
     LOG_REC("Stopping...");
-    processAudio(true);  // 处理剩余音频
+    m_audioDSP->drainResamplers();
+    processAudio(true);
+
+    // flush 后编码器不再接收输入，必须先补齐视频尾帧。
+    while (m_lastEncodedFrame &&
+           m_videoPtsCounter * m_config.audio.sampleRate < m_totalAudioSamples * m_config.base.fps)
+    {
+        m_lastEncodedFrame->pts = m_videoPtsCounter++;
+        encodeAndWriteVideo(m_lastEncodedFrame);
+    }
+    m_currentDuration.store(m_videoPtsCounter * 1000 / m_config.base.fps);
 
     // Flush Video Encoder
     while (true)
@@ -556,41 +517,13 @@ void FFmpegRecorder::run()
         av_packet_free(&pkt);
     }
 
-    // 补帧逻辑 (音画对齐)
-    if (m_lastEncodedFrame)
-    {
-        double videoDur = (double)m_videoPtsCounter / m_config.base.fps;
-        double audioDur = (double)m_totalAudioSamples / m_config.audio.sampleRate;
-        while (videoDur < audioDur)
-        {
-            m_lastEncodedFrame->pts = m_videoPtsCounter;
-            AVPacket* pkt = m_vEncoder->encode(m_lastEncodedFrame);
-            if (pkt)
-            {
-                if (pkt->pts == AV_NOPTS_VALUE)
-                    pkt->pts = m_videoPtsCounter;
-                if (pkt->dts == AV_NOPTS_VALUE)
-                    pkt->dts = m_videoPtsCounter;
-                emitPacket(pkt, true);
-                av_packet_free(&pkt);
-            }
-            m_videoPtsCounter++;
-            videoDur = (double)m_videoPtsCounter / m_config.base.fps;
-        }
-    }
-
     m_sender->stop();
-    m_isRecording = false;
-
-    // 清理控制器
-    if (m_adaptiveCtrl)
+    if (fileMuxer)
     {
-        delete m_adaptiveCtrl;
-        m_adaptiveCtrl = nullptr;
+        QMutexLocker lock(&m_configMutex);
+        m_completedFiles = fileMuxer->completedFiles();
     }
-
     LOG_REC("Finalized.");
-    emit stateChanged(RecorderState::Stopped);
 }
 
 void FFmpegRecorder::updateStats()
@@ -663,58 +596,21 @@ void FFmpegRecorder::updateEncoderBitrate(int bitrate)
     }
 }
 
-void FFmpegRecorder::checkFileSplit(bool isKeyFrame, int64_t currentVideoPts)
+QString FFmpegRecorder::splitPathForPacket(AVPacket const* pkt)
 {
-    // 1. 检查配置是否开启
-    if (!m_config.recording.enable || !m_config.recording.autoFileSplit)
-        return;
+    const auto& rec = m_config.recording;
+    if (!rec.enable || !rec.autoFileSplit || !(pkt->flags & AV_PKT_FLAG_KEY))
+        return {};
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (now - m_lastSplitTime < rec.fileSplitDurationMin * 60000LL)
+        return {};
 
-    // 2. 必须是关键帧才能切
-    if (!isKeyFrame)
-        return;
-
-    // 3. 检查时间间隔
-    qint64 now = QDateTime::currentMSecsSinceEpoch();
-    qint64 intervalMs = m_config.recording.fileSplitDurationMin * 60 * 1000;
-
-    if (now - m_lastSplitTime > intervalMs)
-    {
-        // 触发分片！
-
-        // 生成新文件名
-        // 假设原路径是 C:/Videos/record.mp4
-        // 新路径改为 C:/Videos/record_001.mp4, record_002.mp4 ...
-
-        // 获取原始基础路径 (在 startRecord 时保存一份原始路径 m_originalPath)
-        QFileInfo fileInfo(m_config.recording.pathOrUrl);
-        QString baseName = fileInfo.completeBaseName();  // "record"
-        // 如果文件名本身已经带了 _001，需要剔除吗？
-        // 简单策略：如果用户设定 record.mp4，第一段就是 record.mp4
-        // 第二段变成 record_1.mp4，第三段 record_2.mp4
-
-        m_currentSplitIndex++;
-
-        // 这里的逻辑可以根据你的需求定制命名规则
-        QString newFileName = QString("%1/%2_%3.%4")
-                                  .arg(fileInfo.absolutePath())
-                                  .arg(baseName)
-                                  .arg(m_currentSplitIndex, 3, 10, QChar('0'))  // record_001
-                                  .arg(fileInfo.suffix());
-
-        qInfo() << "[RECORDER] Auto Splitting file to:" << newFileName;
-
-        // 计算音频当前的 PTS (估算)
-        // 注意：StreamSender 需要的是基于 TimeBase 的 PTS。
-        // Video PTS 已经传入。Audio PTS 我们用 m_totalAudioSamples 转换。
-        int64_t currentAudioPts = av_rescale_q(m_totalAudioSamples,
-                                               {1, m_config.audio.sampleRate},
-                                               m_aEncoder->getContext()->time_base);
-
-        // 通知 Sender
-        m_sender->scheduleSplit(newFileName, currentVideoPts, currentAudioPts);
-
-        m_lastSplitTime = now;
-    }
+    m_lastSplitTime = now;
+    const QFileInfo file(rec.pathOrUrl);
+    return QString("%1/%2_%3.%4")
+        .arg(file.absolutePath(), file.completeBaseName())
+        .arg(++m_currentSplitIndex, 3, 10, QChar('0'))
+        .arg(file.suffix());
 }
 
 void FFmpegRecorder::emitPacket(AVPacket* pkt, bool isVideo)
@@ -723,7 +619,10 @@ void FFmpegRecorder::emitPacket(AVPacket* pkt, bool isVideo)
         return;
     AVRational tb =
         isVideo ? m_vEncoder->getContext()->time_base : m_aEncoder->getContext()->time_base;
-    m_sender->pushPacket(pkt, tb, isVideo);
+    // 视频时间基为一帧。补上缺省时长，避免封装器忽略最后一帧的显示时间。
+    if (isVideo && pkt->duration <= 0)
+        pkt->duration = 1;
+    m_sender->pushPacket(pkt, tb, isVideo, isVideo ? splitPathForPacket(pkt) : QString());
 }
 
 void FFmpegRecorder::checkNetworkHealth()
@@ -1091,48 +990,38 @@ void FFmpegRecorder::encodeAndWriteVideo(AVFrame* frame)
         if (pkt->dts == AV_NOPTS_VALUE)
             pkt->dts = frame->pts;
 
-        // [New] 分片检测逻辑
-        bool isKeyFrame = (pkt->flags & AV_PKT_FLAG_KEY);
-        checkFileSplit(isKeyFrame, pkt->pts);
-
         emitPacket(pkt, true);
         av_packet_free(&pkt);
     }
 }
 
-void FFmpegRecorder::processAudio(bool isFadingOut)
+void FFmpegRecorder::processAudio(bool draining)
 {
-    int frameSize = m_aEncoder->getContext()->frame_size;
+    const auto* ctx = m_aEncoder->getContext();
+    const int frameSize = ctx->frame_size;
 
     while (true)
     {
-        int samplesRead = m_audioDSP->popMixedData(m_mixL, m_mixR, frameSize);
-        if (samplesRead < frameSize)
-        {
-            if (!isFadingOut)
-                break;
-            if (samplesRead == 0)
-                break;
-            for (int i = samplesRead; i < frameSize; ++i)
-            {
-                m_mixL[i] = 0;
-                m_mixR[i] = 0;
-            }
-        }
+        int samplesRead = m_audioDSP->popMixedData(m_mixL, m_mixR, frameSize, draining);
+        if (samplesRead <= 0)
+            break;
 
+        // 支持短尾帧时按实际样本数送入，否则使用混音器已填好的静音。
+        m_aFrame->nb_samples = (ctx->codec->capabilities & AV_CODEC_CAP_SMALL_LAST_FRAME)
+                                   ? samplesRead : frameSize;
         if (av_frame_make_writable(m_aFrame) < 0)
             return;
 
         float* dstL = (float*)m_aFrame->data[0];
         float* dstR = (float*)m_aFrame->data[1];
-        memcpy(dstL, m_mixL, frameSize * sizeof(float));
-        memcpy(dstR, m_mixR, frameSize * sizeof(float));
+        memcpy(dstL, m_mixL, m_aFrame->nb_samples * sizeof(float));
+        memcpy(dstR, m_mixR, m_aFrame->nb_samples * sizeof(float));
 
         int64_t ptsOffset = av_rescale_q(
             m_config.audio.globalSyncOffsetMs, {1, 1000}, m_aEncoder->getContext()->time_base);
         m_aFrame->pts = m_totalAudioSamples + ptsOffset;
 
-        m_totalAudioSamples += frameSize;
+        m_totalAudioSamples += m_aFrame->nb_samples;
 
         AVPacket* pkt = m_aEncoder->encode(m_aFrame);
         if (pkt)

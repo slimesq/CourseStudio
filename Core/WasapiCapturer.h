@@ -55,7 +55,6 @@ private:
     void cleanup();
 
 private:
-    std::atomic<bool> m_stopRequested;
     QString m_deviceId;
     DeviceType m_type;
 

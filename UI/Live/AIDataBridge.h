@@ -107,7 +107,8 @@ private:
 
     // 配置
     AIBridgeConfig m_config;
-    int64_t m_lastVideoSaveTime = 0;
+    int64_t m_lastVideoSaveTime = -1;
+    int64_t m_videoOffsetMs = 0;
 
     // FFmpeg Contexts (复用以提升性能)
     SwsContext* m_swsCtx = nullptr;

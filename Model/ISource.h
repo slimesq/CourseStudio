@@ -81,6 +81,7 @@ public:
     // [New] 引用计数机制：释放资源
     void release()
     {
+        std::lock_guard<std::mutex> lock(m_opMutex);
         if (m_activeRefCount.fetch_sub(1) == 1)
         {
             this->stop();  // 只有当这是最后一个引用者时，才关闭硬件/释放资源

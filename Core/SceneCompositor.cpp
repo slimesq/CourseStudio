@@ -50,10 +50,20 @@ SceneCompositor::~SceneCompositor()
 }
 
 // [New] 切换工作模式
+static int liveFrameRate()
+{
+    int fps = static_cast<int>(AppConfig::instance()->getRecorderConfig().base.fps);
+    return fps > 0 ? fps : 30;
+}
+
 void SceneCompositor::setMode(CompositorMode mode)
 {
     if (m_currentMode == mode)
+    {
+        if (mode == CompositorMode::LiveRunning)
+            m_renderThread.updateInterval(liveFrameRate());
         return;
+    }
 
     // 1. 预计算新模式下的目标分辨率
     // 临时切换一下 mode 变量来计算，算完切回来（或者传递参数）
@@ -69,13 +79,7 @@ void SceneCompositor::setMode(CompositorMode mode)
     // 恢复旧值（因为真正的切换在下面，这里只是预判）
     // 其实可以直接赋值 m_currentMode = mode，上面只是为了逻辑严谨
 
-    int targetFps = 25;
-    if (mode == CompositorMode::LiveRunning)
-    {
-        targetFps = AppConfig::instance()->getRecorderConfig().base.fps;
-        if (targetFps <= 0)
-            targetFps = 30;
-    }
+    int targetFps = mode == CompositorMode::LiveRunning ? liveFrameRate() : 25;
 
     qDebug() << "[Compositor] Mode Switch:" << (oldMode == CompositorMode::Editor ? "Edit" : "Live")
              << "->" << (mode == CompositorMode::LiveRunning ? "Live" : "Edit")
@@ -121,10 +125,9 @@ void SceneCompositor::startRendering(int fps)
     m_startTimestamp = GetMicroseconds();
     m_frameCount = 0;
 
-    // [Modified] 初始启动 FPS 根据当前模式决定，忽略传入参数或将其作为初始参考
-    // 但通常 startRendering 时不知道是否直播，这里我们可以默认按 Editor 启动，后续由 LiveController 调整
-    // 或者如果 fps 参数有意义，则使用它
-    int actualFps = (m_currentMode == CompositorMode::LiveRunning) ? fps : 25;
+    const int actualFps = m_currentMode == CompositorMode::LiveRunning
+                              ? (fps > 0 ? fps : liveFrameRate())
+                              : 25;
     m_renderThread.start(actualFps, std::bind(&SceneCompositor::renderLoop, this));
 }
 

@@ -2,6 +2,7 @@
 #define RESOURCESERVICE_H
 
 #include <QObject>
+#include <functional>
 #include <QJsonObject>
 #include <QString>
 #include <QVariantMap>
@@ -94,7 +95,8 @@ public:
      * @param mediaType 文件类型 (默认为0，具体视业务而定)
      * @note 对应 POST /resource/media/liveRecord/upload
      */
-    void uploadLiveRecord(QString const& filePath, long long roomId, int mediaType = 0);
+    void uploadLiveRecord(QString const& filePath, long long roomId, int mediaType = 0,
+                          std::function<void(bool)> completion = {});
 
     /**
      * @brief 上传直播过程文件 (PCM音频/YUV视频)

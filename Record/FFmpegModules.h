@@ -8,6 +8,9 @@
 #include <QQueue>
 #include <QMutex>
 #include <QFile>
+#include <QFileInfo>
+#include <QStringList>
+#include <QUuid>
 #include <QThread>
 #include <QWaitCondition>
 #include <memory>
@@ -82,16 +85,15 @@ public:
         return ret;
     }
 
+    bool writeHeader()
+    {
+        m_headerWritten = fmtCtx && vStream && aStream && avformat_write_header(fmtCtx, nullptr) >= 0;
+        return m_headerWritten;
+    }
+
     virtual void close()
     {
-        if (fmtCtx)
-        {
-            av_write_trailer(fmtCtx);
-            if (!(fmtCtx->oformat->flags & AVFMT_NOFILE))
-                avio_closep(&fmtCtx->pb);
-            avformat_free_context(fmtCtx);
-            fmtCtx = nullptr;
-        }
+        finalize();
     }
 
     virtual bool isNetworkStream() const
@@ -146,6 +148,27 @@ public:
     }
 
 protected:
+    // 打开文件失败或没有写完文件头时，不能调用 av_write_trailer。
+    bool finalize()
+    {
+        if (!fmtCtx)
+            return false;
+        bool ok = m_headerWritten && av_write_trailer(fmtCtx) >= 0;
+        if (fmtCtx->pb && !(fmtCtx->oformat->flags & AVFMT_NOFILE))
+        {
+            if (fmtCtx->pb->error < 0)
+                ok = false;
+            if (avio_closep(&fmtCtx->pb) < 0)
+                ok = false;
+        }
+        avformat_free_context(fmtCtx);
+        fmtCtx = nullptr;
+        vStream = aStream = nullptr;
+        m_headerWritten = false;
+        return ok;
+    }
+
+    bool m_headerWritten = false;
     AVFormatContext* fmtCtx = nullptr;
     AVStream* vStream = nullptr;
     AVStream* aStream = nullptr;
@@ -161,20 +184,39 @@ class FileMuxer : public BaseMuxer
 public:
     bool init(QString const& path, RecorderConfig const& config) override
     {
-        m_path = path;
         m_config = config;
-        int ret =
-            avformat_alloc_output_context2(&fmtCtx, nullptr, nullptr, path.toStdString().c_str());
-        if (ret < 0 || !fmtCtx)
-            return false;
-        if (!(fmtCtx->oformat->flags & AVFMT_NOFILE))
+        QFileInfo info(path);
+        m_path = info.absoluteFilePath();
+        // 同名录像仍可能在上传，给新录像分配独立路径。
+        if (info.exists())
         {
-            ret = avio_open(&fmtCtx->pb, path.toStdString().c_str(), AVIO_FLAG_WRITE);
-            if (ret < 0)
-                return false;
+            m_path = info.absolutePath() + "/" + info.completeBaseName() + "_" +
+                     QUuid::createUuid().toString(QUuid::Id128) + "." + info.suffix();
         }
+        const QByteArray encoded = m_path.toUtf8();
+        if (avformat_alloc_output_context2(&fmtCtx, nullptr, nullptr, encoded.constData()) < 0 ||
+            !fmtCtx)
+            return false;
+        QFile reservation(m_path);
+        if (!reservation.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+            return false;
+        reservation.close();
+        if (avio_open(&fmtCtx->pb, encoded.constData(), AVIO_FLAG_WRITE) < 0)
+        {
+            QFile::remove(m_path);
+            return false;
+        }
+        LOG_IO("Recording to:" << m_path);
         return true;
     }
+
+    void close() override
+    {
+        if (finalize() && m_hasVideo && !m_writeFailed)
+            m_completedFiles.append(m_path);
+    }
+
+    QStringList completedFiles() const { return m_completedFiles; }
 
     // [New] 实现 writePacket 处理 PTS 重置
     int writePacket(AVPacket* pkt, AVRational const& sourceTimeBase, bool isVideo) override
@@ -192,9 +234,8 @@ public:
         // --- 核心：减去偏移量，实现新文件时间戳归零 ---
         int64_t* offset = isVideo ? &m_videoPtsOffset : &m_audioPtsOffset;
 
-        // 如果是该文件的第一帧，记录当前 PTS 作为偏移量
-        // 注意：这里简单的逻辑可能需要根据实际流的情况微调
-        // 比如我们可以在 rotate 被调用时设置一个标志位 "need_reset_offset"
+        if (*offset == AV_NOPTS_VALUE)
+            *offset = localPkt->pts == AV_NOPTS_VALUE ? 0 : localPkt->pts;
 
         if (localPkt->pts != AV_NOPTS_VALUE)
         {
@@ -210,6 +251,8 @@ public:
 
         int ret = av_interleaved_write_frame(fmtCtx, localPkt);
         av_packet_free(&localPkt);
+        m_writeFailed |= ret < 0;
+        m_hasVideo |= isVideo && ret >= 0;
         return ret;
     }
 
@@ -219,87 +262,37 @@ public:
         if (!fmtCtx)
             return false;
 
-        LOG_IO("Rotating file to: " << newPath);
-
-        // 1. 写尾部并关闭旧文件
-        av_write_trailer(fmtCtx);
-        if (!(fmtCtx->oformat->flags & AVFMT_NOFILE))
-        {
-            avio_closep(&fmtCtx->pb);
-        }
-
-        // 保存旧的编解码参数，用于创建新 Context
-        AVCodecParameters* vPar = nullptr;
-        AVCodecParameters* aPar = nullptr;
-        if (vStream)
-        {
-            vPar = avcodec_parameters_alloc();
-            avcodec_parameters_copy(vPar, vStream->codecpar);
-        }
-        if (aStream)
-        {
-            aPar = avcodec_parameters_alloc();
-            avcodec_parameters_copy(aPar, aStream->codecpar);
-        }
-
-        // 释放旧 Context
-        avformat_free_context(fmtCtx);
-        fmtCtx = nullptr;
-        vStream = nullptr;
-        aStream = nullptr;
-
-        // 2. 创建新 Context
-        m_path = newPath;
-        int ret =
-            avformat_alloc_output_context2(&fmtCtx, nullptr, nullptr, m_path.toStdString().c_str());
-        if (ret < 0)
-        {
-            if (vPar)
-                avcodec_parameters_free(&vPar);
-            if (aPar)
-                avcodec_parameters_free(&aPar);
+        // 先准备新文件，打开失败时仍可继续写旧文件。
+        FileMuxer next;
+        if (!next.init(newPath, m_config))
             return false;
-        }
+        auto copyStream = [&](AVStream* source) -> AVStream* {
+            AVStream* stream = avformat_new_stream(next.fmtCtx, nullptr);
+            if (!stream || avcodec_parameters_copy(stream->codecpar, source->codecpar) < 0)
+                return nullptr;
+            stream->time_base = source->time_base;
+            return stream;
+        };
+        next.vStream = copyStream(vStream);
+        next.aStream = copyStream(aStream);
+        if (!next.writeHeader())
+            return false;
 
-        // 3. 恢复流信息
-        if (vPar)
-        {
-            vStream = avformat_new_stream(fmtCtx, nullptr);
-            avcodec_parameters_copy(vStream->codecpar, vPar);
-            avcodec_parameters_free(&vPar);
-        }
-        if (aPar)
-        {
-            aStream = avformat_new_stream(fmtCtx, nullptr);
-            avcodec_parameters_copy(aStream->codecpar, aPar);
-            avcodec_parameters_free(&aPar);
-        }
-
-        // 4. 打开新文件
-        if (!(fmtCtx->oformat->flags & AVFMT_NOFILE))
-        {
-            ret = avio_open(&fmtCtx->pb, m_path.toStdString().c_str(), AVIO_FLAG_WRITE);
-            if (ret < 0)
-                return false;
-        }
-
-        // 5. 写头部
-        avformat_write_header(fmtCtx, nullptr);
-
-        // 6. [关键] 更新偏移量
-        // 设置标志位，让 writePacket 在下一次写入时捕获当前 PTS 作为 offset
-        // 简单做法：我们不在这里设 offset，而是在 Sender 线程里，
-        // 在调用 rotate 的那一刻，把当前的 video pts 传进来作为 offset。
-
+        close();
+        std::swap(fmtCtx, next.fmtCtx);
+        std::swap(vStream, next.vStream);
+        std::swap(aStream, next.aStream);
+        std::swap(m_headerWritten, next.m_headerWritten);
+        m_path = next.m_path;
+        m_writeFailed = m_hasVideo = false;
+        m_videoPtsOffset = m_audioPtsOffset = AV_NOPTS_VALUE;
         return true;
     }
 
-    // 辅助：设置偏移量
-    void setPtsOffsets(int64_t vOffset, int64_t aOffset)
-    {
-        m_videoPtsOffset = vOffset;
-        m_audioPtsOffset = aOffset;
-    }
+private:
+    QStringList m_completedFiles;
+    bool m_hasVideo = false;
+    bool m_writeFailed = false;
 };
 
 class StreamMuxer : public BaseMuxer
@@ -420,7 +413,6 @@ struct AsyncPacket
     AVRational timeBase;
     bool isVideo;
     bool isKeyFrame;
-    bool triggerSplit = false;  // 该包是否触发分片
     QString splitNewPath = "";  // 分片后的新文件路径
 };
 
@@ -511,12 +503,12 @@ public:
         m_muxers = muxers;
     }
 
-    void pushPacket(AVPacket* pkt, AVRational tb, bool isVideo)
+    void pushPacket(AVPacket* pkt, AVRational tb, bool isVideo, QString const& splitPath = {})
     {
         AVPacket* clone = av_packet_clone(pkt);
         bool isKey = (pkt->flags & AV_PKT_FLAG_KEY);
         if (clone)
-            m_queue.push({clone, tb, isVideo, isKey});
+            m_queue.push({clone, tb, isVideo, isKey, splitPath});
     }
 
     void stop()
@@ -543,16 +535,6 @@ public:
         return m_bytesSent.load();
     }
 
-    // [New] 外部调用此函数安排分片
-    void scheduleSplit(QString const& newPath, int64_t currentVideoPts, int64_t currentAudioPts)
-    {
-        QMutexLocker lock(&m_splitMutex);
-        m_nextFilePath = newPath;
-        m_pendingSplitVideoPts = currentVideoPts;
-        m_pendingSplitAudioPts = currentAudioPts;
-        m_splitRequested = true;
-    }
-
 protected:
     void run() override
     {
@@ -562,45 +544,19 @@ protected:
 
         while (true)
         {
-            if (m_splitRequested)
-            {
-                QString newPath;
-                int64_t vPts, aPts;
-                {
-                    QMutexLocker lock(&m_splitMutex);
-                    if (m_splitRequested)
-                    {
-                        newPath = m_nextFilePath;
-                        vPts = m_pendingSplitVideoPts;
-                        aPts = m_pendingSplitAudioPts;
-                        m_splitRequested = false;
-                    }
-                }
-
-                if (!newPath.isEmpty())
-                {
-                    for (auto& muxer : m_muxers)
-                    {
-                        // 只有本地文件 Muxer 需要切片，网络流不需要
-                        if (!muxer->isNetworkStream())
-                        {
-                            // 调用 rotate
-                            if (muxer->rotate(newPath))
-                            {
-                                // 强制转换类型设置偏移
-                                auto fileMuxer = std::dynamic_pointer_cast<FileMuxer>(muxer);
-                                if (fileMuxer)
-                                {
-                                    fileMuxer->setPtsOffsets(vPts, aPts);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             AsyncPacket p = m_queue.pop();
             if (p.pkt == nullptr)
                 break;
+
+            // 分片标记随关键帧排队，积压的旧包仍写入上一段。
+            if (p.isVideo && p.isKeyFrame && !p.splitNewPath.isEmpty())
+            {
+                for (auto& muxer : m_muxers)
+                {
+                    if (!muxer->isNetworkStream() && !muxer->rotate(p.splitNewPath))
+                        LOG_IO("Failed to split file:" << p.splitNewPath);
+                }
+            }
 
             if (++reconnectCounter > 30)
             {
@@ -662,11 +618,6 @@ private:
     PacketQueue m_queue;
     std::vector<std::shared_ptr<BaseMuxer>> m_muxers;
     std::atomic<uint64_t> m_bytesSent{0};
-    QMutex m_splitMutex;
-    bool m_splitRequested = false;
-    QString m_nextFilePath;
-    int64_t m_pendingSplitVideoPts = 0;
-    int64_t m_pendingSplitAudioPts = 0;
 };
 
 // --- VideoEncoder ---
@@ -849,7 +800,10 @@ private:
             av_opt_set(ctx->priv_data, "tune", "zerolatency", 0);
 
             // preset: superfast 够快且画质尚可，veryfast 也可以。ultrafast 画质损失较大。
-            QString preset = transConf.preset.isEmpty() ? "veryfast" : transConf.preset;
+            // NVENC 的 p1～p7 不能传给回退编码器 libx264。
+            static const QStringList presets = {"ultrafast", "superfast", "veryfast", "faster",
+                                                "fast", "medium", "slow", "slower", "veryslow", "placebo"};
+            const QString preset = presets.contains(transConf.preset) ? transConf.preset : "veryfast";
             av_opt_set(ctx->priv_data, "preset", preset.toStdString().c_str(), 0);
 
             // 强制关键帧间隔，防止 scenecut (场景切换检测) 导致关键帧不可控，影响流畅度
@@ -1061,7 +1015,7 @@ class AudioDSP
     {
         AVAudioFifo* fifo = nullptr;
         SwrContext* swr = nullptr;
-        uint8_t** resampleBuffer = nullptr;
+        std::vector<float> resampleBuffer;
         int lastInputRate = 0;
         int lastInputChannels = 0;
         float volume = 1.0f;
@@ -1122,22 +1076,34 @@ public:
             ctx.fifo = av_audio_fifo_alloc(AV_SAMPLE_FMT_FLT, m_outChannels, 4096);
             ctx.lastInputRate = inRate;
             ctx.lastInputChannels = inChannels;
-            if (ctx.resampleBuffer)
-                av_freep(&ctx.resampleBuffer[0]);
-            av_samples_alloc_array_and_samples(
-                &ctx.resampleBuffer, nullptr, m_outChannels, 4096, AV_SAMPLE_FMT_FLT, 0);
         }
         int inSamples = data.size() / (inChannels * sizeof(float));
         uint8_t const* inputData[] = {(uint8_t const*)data.constData()};
         int outSamplesMax = av_rescale_rnd(
             swr_get_delay(ctx.swr, inRate) + inSamples, m_outRate, inRate, AV_ROUND_UP);
-        int convertedSamples =
-            swr_convert(ctx.swr, ctx.resampleBuffer, outSamplesMax, inputData, inSamples);
+        ctx.resampleBuffer.resize(outSamplesMax * m_outChannels);
+        uint8_t* output = reinterpret_cast<uint8_t*>(ctx.resampleBuffer.data());
+        int convertedSamples = swr_convert(ctx.swr, &output, outSamplesMax, inputData, inSamples);
         if (convertedSamples > 0)
-            av_audio_fifo_write(ctx.fifo, (void**)ctx.resampleBuffer, convertedSamples);
+            av_audio_fifo_write(ctx.fifo, reinterpret_cast<void**>(&output), convertedSamples);
     }
 
-    int popMixedData(float* outL, float* outR, int nbSamples)
+    void drainResamplers()
+    {
+        QMutexLocker lock(&m_mutex);
+        for (auto& source : sources)
+        {
+            if (!source.swr || !source.fifo)
+                continue;
+            source.resampleBuffer.resize(4096 * m_outChannels);
+            uint8_t* output = reinterpret_cast<uint8_t*>(source.resampleBuffer.data());
+            int count;
+            while ((count = swr_convert(source.swr, &output, 4096, nullptr, 0)) > 0)
+                av_audio_fifo_write(source.fifo, reinterpret_cast<void**>(&output), count);
+        }
+    }
+
+    int popMixedData(float* outL, float* outR, int nbSamples, bool draining = false)
     {
         QMutexLocker lock(&m_mutex);
         memset(outL, 0, nbSamples * sizeof(float));
@@ -1150,7 +1116,22 @@ public:
             tmpSize = nbSamples;
         }
 
-        bool hasOutput = false;
+        // 两个采集回调到达时间略有先后。至多等一帧，避免把同时的声音拼成先后两帧。
+        // 某一路长时间没有数据时，另一路仍可持续输出。停录时直接取完余量。
+        if (!draining && m_enabledSources.value(AUDIO_SOURCE_MIC) &&
+            m_enabledSources.value(AUDIO_SOURCE_SYSTEM))
+        {
+            auto buffered = [this](int id) {
+                auto* fifo = sources[id].fifo;
+                return fifo ? av_audio_fifo_size(fifo) : 0;
+            };
+            const int mic = buffered(AUDIO_SOURCE_MIC);
+            const int system = buffered(AUDIO_SOURCE_SYSTEM);
+            if (qMin(mic, system) < nbSamples && qMax(mic, system) < 2 * nbSamples)
+                return 0;
+        }
+
+        int mixedSamples = 0;
         for (auto key : sources.keys())
         {
             if (!m_enabledSources[key])
@@ -1158,19 +1139,19 @@ public:
             auto& s = sources[key];
             if (!s.fifo)
                 continue;
-            if (av_audio_fifo_size(s.fifo) >= nbSamples)
+            int available = av_audio_fifo_size(s.fifo);
+            if (available == 0 || (!draining && available < nbSamples))
+                continue;
+            void* bufPtr = tmpBuf;
+            int count = av_audio_fifo_read(s.fifo, &bufPtr, qMin(available, nbSamples));
+            for (int i = 0; i < count; ++i)
             {
-                void* bufPtr = tmpBuf;
-                av_audio_fifo_read(s.fifo, &bufPtr, nbSamples);
-                for (int i = 0; i < nbSamples; ++i)
-                {
-                    outL[i] += tmpBuf[i * 2] * s.volume;
-                    outR[i] += tmpBuf[i * 2 + 1] * s.volume;
-                }
-                hasOutput = true;
+                outL[i] += tmpBuf[i * 2] * s.volume;
+                outR[i] += tmpBuf[i * 2 + 1] * s.volume;
             }
+            mixedSamples = qMax(mixedSamples, count);
         }
-        if (!hasOutput)
+        if (!mixedSamples)
             return 0;
 
         for (int i = 0; i < nbSamples; ++i)
@@ -1178,7 +1159,7 @@ public:
             outL[i] = std::tanh(outL[i]);
             outR[i] = std::tanh(outR[i]);
         }
-        return nbSamples;
+        return mixedSamples;
     }
 
     void clean()
@@ -1195,11 +1176,6 @@ public:
             {
                 swr_free(&sources[key].swr);
                 sources[key].swr = nullptr;
-            }
-            if (sources[key].resampleBuffer)
-            {
-                av_freep(&sources[key].resampleBuffer[0]);
-                av_freep(&sources[key].resampleBuffer);
             }
         }
         if (tmpBuf)

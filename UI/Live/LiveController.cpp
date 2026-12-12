@@ -3,6 +3,7 @@
 #include "RecordSettingsDialog.h"
 #include "skinmgr.h"
 #include <QDebug>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonObject>
 #include "ResourceService.h"
@@ -13,21 +14,20 @@ LiveController::LiveController(QObject* parent) : QObject(parent)
     m_micCapturer = new WasapiCapturer(this);
     m_sysCapturer = new WasapiCapturer(this);
 
-    connect(
-        m_micCapturer, &WasapiCapturer::audioDataReady, this, &LiveController::onAudioDataReceived);
-    connect(
-        m_sysCapturer, &WasapiCapturer::audioDataReady, this, &LiveController::onAudioDataReceived);
+    auto forwardAudio = [this](WasapiCapturer* capturer, int sourceId) {
+        connect(capturer, &WasapiCapturer::audioDataReady, this,
+                [this, sourceId](QByteArray const& data, int rate, int channels) {
+                    onAudioDataReceived(sourceId, data, rate, channels);
+                });
+    };
+    forwardAudio(m_micCapturer, AUDIO_SOURCE_MIC);
+    forwardAudio(m_sysCapturer, AUDIO_SOURCE_SYSTEM);
 
     // [New] 转发音量信号
     connect(
         m_micCapturer, &WasapiCapturer::volumeLevelChanged, this, &LiveController::micVolumeLevel);
     connect(
         m_sysCapturer, &WasapiCapturer::volumeLevelChanged, this, &LiveController::sysVolumeLevel);
-
-    connect(ResourceService::instance(),
-            &ResourceService::liveRecordUploaded,
-            this,
-            &LiveController::onRecordUploadFinished);
 
     m_liveTimer = new QTimer(this);
     m_liveTimer->setInterval(1000);
@@ -117,8 +117,6 @@ void LiveController::initSimulationData()
 
 void LiveController::startAudioMonitoring()
 {
-    RecorderConfig config = AppConfig::instance()->getRecorderConfig();
-
     if (m_micCapturer && !m_micCapturer->isRunning())
     {
         // 默认使用默认麦克风
@@ -352,9 +350,9 @@ void LiveController::realStartLive()
 {
     RecorderConfig config = AppConfig::instance()->getRecorderConfig();
 
-    m_lastRecordingPath = config.recording.pathOrUrl;
     m_shouldKeepRecord = config.recording.keepFile;
-    m_lastRoomId = m_currentRoomId;
+    m_streaming = config.streaming.enable;
+    m_recordingRoomId = m_streaming ? m_currentRoomId : m_roomId;
 
     // [CRITICAL FIX] 1. Pre-flight Check for Push Targets
     // 如果开启了推流，必须确保至少有一个有效的推流地址
@@ -410,20 +408,7 @@ void LiveController::realStartLive()
         }
     }
 
-    // Step 6: Start Audio Capture
-    if (m_micCapturer && config.mixMicrophone)
-    {
-        m_micCapturer->setDevice("", WasapiCapturer::Microphone);
-        m_micCapturer->start();
-    }
-    if (m_sysCapturer && config.mixSystemAudio)
-    {
-        m_sysCapturer->setDevice("", WasapiCapturer::SystemLoopback);
-        m_sysCapturer->start();
-    }
-
-    // [New] 启动异常状态轮询
-    startStatusPolling();
+    // 两个采集器已由 startAudioMonitoring 启动，混音开关在 AudioDSP 生效。
 
     // Step 7: Update State
     m_isLiveRunning = true;
@@ -438,6 +423,7 @@ void LiveController::realStartLive()
     if (config.streaming.enable && m_currentRoomId > 0)
     {
         LiveService::instance()->changeLiveStatus(m_currentRoomId, 1);
+        startStatusPolling();
     }
 }
 
@@ -447,47 +433,57 @@ void LiveController::stopLive()
         return;
 
     m_isLiveRunning = false;
+    m_micCapturer->stop();
+    m_sysCapturer->stop();
     if (m_recordController)
         m_recordController->stopTask();
-    if (m_micCapturer)
-        m_micCapturer->stop();
-    if (m_sysCapturer)
-        m_sysCapturer->stop();
+    // 下一次启动前，两个采集线程都必须结束上一次的设备会话。
+    m_micCapturer->wait();
+    m_sysCapturer->wait();
     m_liveTimer->stop();
 
     // [New] 停止轮询
     stopStatusPolling();
 
-    emit liveStateChanged(false);
+    if (m_streaming && m_recordingRoomId > 0)
+        LiveService::instance()->changeLiveStatus(m_recordingRoomId, 0);
+    m_streaming = false;
 
-    // [New] Notify Server (Change Status to OFF)
-    RecorderConfig config = AppConfig::instance()->getRecorderConfig();
-    if (config.streaming.enable && m_currentRoomId > 0)
+    // 发送线程已经写完文件尾。每个分片有独立路径和回调，后续开播不会改变它们。
+    if (m_recordController && m_recordingRoomId > 0)
     {
-        LiveService::instance()->changeLiveStatus(m_currentRoomId, 0);
+        const auto files = m_recordController->getRecorder()->completedFiles();
+        for (const auto& path : files)
+        {
+            const QFileInfo file(path);
+            if (!file.isFile() || file.size() <= 0)
+                continue;
+            const auto unchanged = [path, size = file.size(), modified = file.lastModified()] {
+                const QFileInfo current(path);
+                return current.isFile() && current.size() == size && current.lastModified() == modified;
+            };
+            auto* service = ResourceService::instance();
+            QTimer::singleShot(2000, service, [service, path, unchanged, room = m_recordingRoomId,
+                                               keep = m_shouldKeepRecord] {
+                if (!unchanged())
+                    return;
+                service->uploadLiveRecord(path, room, 0, [path, unchanged, keep](bool uploaded) {
+                    if (!uploaded)
+                        qWarning() << "录像上传未确认，已保留文件" << path;
+                    else if (!keep && unchanged() && !QFile::remove(path))
+                        qWarning() << "无法删除已上传的临时录像" << path;
+                });
+            });
+        }
     }
-
-    QTimer::singleShot(2000, this, [this]() {
-        if (QFile::exists(m_lastRecordingPath))
-        {
-            qInfo() << "[LiveController] Starting Record Upload:" << m_lastRecordingPath;
-
-            // 调用上传接口
-            // 注意：这里需要 roomId，且 mediaType 默认为 0 (根据 ResourceService 定义)
-            ResourceService::instance()->uploadLiveRecord(m_lastRecordingPath, m_lastRoomId, 0);
-        }
-        else
-        {
-            qWarning() << "[LiveController] Record file not found:" << m_lastRecordingPath;
-        }
-    });
+    emit liveStateChanged(false);
 }
 
 void LiveController::startStatusPolling()
 {
-    if (m_statusPollTimer && !m_statusPollTimer->isActive() && m_currentRoomId > 0)
+    if (m_statusPollTimer && !m_statusPollTimer->isActive() && m_recordingRoomId > 0)
     {
-        qInfo() << "[LiveController] Starting live status polling for Room:" << m_currentRoomId;
+        qInfo() << "[LiveController] Starting live status polling for Room:" << m_recordingRoomId;
         // 立即执行一次，不要等第一个周期
         onStatusPollTimeout();
         m_statusPollTimer->start();
@@ -518,37 +514,6 @@ void LiveController::onLiveStatusChanged(bool success,
     }
 }
 
-void LiveController::onRecordUploadFinished(bool success, QString const& url, QString const& msg)
-{
-    if (success)
-    {
-        qInfo() << "[LiveController] Record Upload Success:" << url;
-
-        // [核心逻辑] 根据用户配置决定去留
-        if (!m_shouldKeepRecord)
-        {
-            if (QFile::remove(m_lastRecordingPath))
-            {
-                qInfo() << "[LiveController] Temp record file deleted:" << m_lastRecordingPath;
-            }
-            else
-            {
-                qWarning() << "[LiveController] Failed to delete temp record:"
-                           << m_lastRecordingPath;
-            }
-        }
-        else
-        {
-            qInfo() << "[LiveController] Record file kept locally as requested.";
-        }
-    }
-    else
-    {
-        qWarning() << "[LiveController] Record Upload Failed:" << msg;
-        // 上传失败时，通常建议保留文件以防丢失，或者提示用户
-    }
-}
-
 void LiveController::onLiveStatusFetched(bool success,
                                          QJsonObject const& statusData,
                                          QString const& msg)
@@ -562,7 +527,7 @@ void LiveController::onLiveStatusFetched(bool success,
 
     // 校验房间 ID 是否匹配 (防止处理旧的回调)
     long long roomId = statusData["roomId"].toVariant().toLongLong();
-    if (roomId != m_currentRoomId)
+    if (!m_isLiveRunning || !m_streaming || roomId != m_recordingRoomId)
         return;
 
     // 获取状态字段 (0=正常, 1=有异常)
@@ -600,10 +565,10 @@ void LiveController::onLiveStatusFetched(bool success,
 
 void LiveController::onStatusPollTimeout()
 {
-    if (m_isLiveRunning && m_currentRoomId > 0)
+    if (m_isLiveRunning && m_streaming && m_recordingRoomId > 0)
     {
         // 调用 Service 发起查询
-        LiveService::instance()->fetchLiveRoomStatus(m_currentRoomId);
+        LiveService::instance()->fetchLiveRoomStatus(m_recordingRoomId);
     }
 }
 
@@ -658,7 +623,7 @@ void LiveController::handleYuvFrame(std::vector<uint8_t> const& data,
 
 void LiveController::onRecorderStateChanged(RecorderState state)
 {
-    if (state == RecorderState::Stopped)
+    if (state == RecorderState::Stopped && !m_recordController->getRecorder()->isRecording())
     {
         // If we think we are live, but recorder stopped, we must sync state
         if (m_isLiveRunning)
@@ -733,11 +698,12 @@ void LiveController::enableAIAnalysis(bool enable, QString const& savePath)
     }
 }
 
-void LiveController::onAudioDataReceived(QByteArray const& data, int sampleRate, int channels)
+void LiveController::onAudioDataReceived(int sourceId, QByteArray const& data,
+                                         int sampleRate, int channels)
 {
     if (m_isLiveRunning && m_recordController)
     {
-        m_recordController->addAudioData(data, sampleRate, channels);
+        m_recordController->addAudioData(sourceId, data, sampleRate, channels);
     }
 
     // [New] AI 旁路 Hook (热插拔)

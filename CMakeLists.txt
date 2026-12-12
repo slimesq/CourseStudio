@@ -18,6 +18,10 @@ foreach(component IN ITEMS avcodec avformat avutil swresample swscale)
     find_library(FFMPEG_${upper_component}_LIBRARY NAMES ${component}
         HINTS "${FFMPEG_ROOT}/lib" REQUIRED)
     list(APPEND FFMPEG_LIBRARIES "${FFMPEG_${upper_component}_LIBRARY}")
+    # Qt may provide same-name DLLs without the software encoders used here.
+    get_filename_component(ffmpeg_lib_dir "${FFMPEG_${upper_component}_LIBRARY}" DIRECTORY)
+    file(GLOB component_dll "${ffmpeg_lib_dir}/../bin/${component}-[0-9]*.dll")
+    list(APPEND FFMPEG_RUNTIME_DLLS ${component_dll})
 endforeach()
 
 # CUDA experiments and standalone demo windows are separate from the application.
@@ -39,6 +43,12 @@ endforeach()
 set(PROJECT_SOURCES ${PROJECT_ROOT_SOURCES} ${PROJECT_MODULE_SOURCES}
     res.qrc img.qrc)
 add_executable(CourseStudio WIN32 ${PROJECT_SOURCES})
+if(FFMPEG_RUNTIME_DLLS)
+    add_custom_command(TARGET CourseStudio POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            ${FFMPEG_RUNTIME_DLLS} "$<TARGET_FILE_DIR:CourseStudio>"
+        VERBATIM)
+endif()
 set_target_properties(CourseStudio PROPERTIES
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED ON

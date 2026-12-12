@@ -26,7 +26,7 @@ public:
     explicit SceneCompositor(std::shared_ptr<Scene> scene, QObject* parent = nullptr);
     ~SceneCompositor();
 
-    void startRendering(int fps = 30);
+    void startRendering(int fps = 0);
     void stopRendering();
 
     // [New] 切换工作模式

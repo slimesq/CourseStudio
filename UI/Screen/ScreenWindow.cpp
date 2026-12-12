@@ -276,8 +276,11 @@ void ScreenWindow::onSceneSelected(QListWidgetItem* item)
                 Qt::QueuedConnection);
             connect(m_compositor,
                     &SceneCompositor::yuvFrameReady,
-                    m_liveCtrl,
-                    &LiveController::handleYuvFrame,
+                    this,
+                    [this, currentGen](const std::vector<uint8_t>& frame, int w, int h, int64_t pts) {
+                        if (m_canvasView && m_canvasView->currentGeneration() == currentGen)
+                            m_liveCtrl->handleYuvFrame(frame, w, h, pts);
+                    },
                     Qt::QueuedConnection);
 
             m_compositor->startRendering();
@@ -357,8 +360,11 @@ void ScreenWindow::setupConnections()
                     Qt::QueuedConnection);
                 connect(m_compositor,
                         &SceneCompositor::yuvFrameReady,
-                        m_liveCtrl,
-                        &LiveController::handleYuvFrame,
+                        this,
+                        [this, currentGen](const std::vector<uint8_t>& frame, int w, int h, int64_t pts) {
+                            if (m_canvasView && m_canvasView->currentGeneration() == currentGen)
+                                m_liveCtrl->handleYuvFrame(frame, w, h, pts);
+                        },
                         Qt::QueuedConnection);
 
                 if (m_liveCtrl && m_liveCtrl->isLiveRunning())
@@ -1067,7 +1073,7 @@ void ScreenWindow::suspendRendering()
 void ScreenWindow::resumeRendering()
 {
     if (m_compositor)
-        m_compositor->startRendering(30);
+        m_compositor->startRendering();
     else if (!m_sceneCtrl->getCurrentScene() && m_sceneListWidget->count() > 0)
         onSceneSelected(m_sceneListWidget->item(0));
 }

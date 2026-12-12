@@ -8,6 +8,7 @@
 #include <QFile>
 #include <QJsonObject>
 #include <QMap>
+#include <functional>
 
 class HttpManager : public QObject
 {
@@ -24,7 +25,11 @@ public:
     // 文件上传接口 (Form-Data)
     // filePath: 本地文件绝对路径
     // params: 需要随文件一起提交的文本字段 (如 groupid)
-    void upload(QString const& url, QString const& filePath, QMap<QString, QString> const& params);
+    using UploadCompletion = std::function<void(bool, QJsonObject const&)>;
+    void upload(QString const& url,
+                QString const& filePath,
+                QMap<QString, QString> const& params,
+                UploadCompletion completion = {});
     void upload(QString const& url,
                 QByteArray const& data,
                 QString const& virtualFileName,
@@ -55,7 +60,8 @@ private:
 
     QNetworkRequest prepareRequest(QString const& url,
                                    QString const& contentType = "application/json");
-    void handleReply(QNetworkReply* reply, QString const& originalUrl);
+    void handleReply(QNetworkReply* reply, QString const& originalUrl,
+                     UploadCompletion completion = {});
 };
 
 #endif  // HTTPMANAGER_H

@@ -25,7 +25,7 @@ public:
     void setVideoBase(VideoBaseConfig const& cfg);
     void setStreaming(TranscodeConfig const& cfg);
     void setRecording(TranscodeConfig const& cfg);
-    void setAudio(AudioConfig const& cfg);
+    void setAudio(AudioConfig const& cfg, bool mixMicrophone, bool mixSystemAudio);
     void setAIConfig(AIConfig const& cfg);
 
     void resetStreamingToEmpty();  // 新增

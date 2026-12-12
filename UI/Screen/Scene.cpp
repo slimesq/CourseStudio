@@ -232,35 +232,25 @@ void Scene::removeSource(std::shared_ptr<SceneItem> item)
 {
     if (!item)
         return;
-    std::shared_ptr<SceneItem> keepAlive = item;
-
-    // 1. 分离源
-    std::shared_ptr<ISource> sourceToKill = item->detachSource();
-
-    // 2. [核心优化] 不要直接 release，而是交给 Manager 异步销毁
-    // 这样 stop() 的 600ms 耗时会发生在后台线程，UI 瞬间响应
-    if (sourceToKill)
-    {
-        qDebug() << "[Scene] Offloading source destruction:" << sourceToKill->getName().c_str();
-        SharedSourceManager::instance().releaseSourceAsync(sourceToKill);
-    }
-
+    std::shared_ptr<ISource> source;
+    bool wasActive;
     {
         std::lock_guard<std::recursive_mutex> lock(m_mutex);
         auto it = std::find(m_items.begin(), m_items.end(), item);
-        if (it != m_items.end())
-        {
-            disconnect(it->get(), nullptr, this, nullptr);
-            m_items.erase(it);
-        }
-        else
-        {
+        if (it == m_items.end())
             return;
-        }
+        wasActive = m_isActive;
+        source = item->detachSource();
+        disconnect(item.get(), nullptr, this, nullptr);
+        m_items.erase(it);
     }
+    // 活跃图层的使用计数与缓存里的 shared_ptr 引用计数相互独立。
+    if (source && wasActive)
+        source->release();
+    SharedSourceManager::instance().releaseSourceAsync(std::move(source));
     markDirty();
     emit dataChangedAndSaved();
-    emit itemRemoved(keepAlive);
+    emit itemRemoved(item);
 }
 
 // ... (ZOrder, clear same as before) ...
@@ -318,11 +308,13 @@ void Scene::sendItemBackward(std::shared_ptr<SceneItem> item)
 void Scene::clear(bool save)
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    // for (auto& item : m_items) {
-    //     if (auto src = item->getSource()) {
-    //         if (m_isActive) src->release(); // Release instead of stop
-    //     }
-    // }
+    disconnectItemSignals();
+    if (m_isActive)
+    {
+        for (auto const& item : m_items)
+            if (auto source = item->getSource())
+                source->release();
+    }
     if (!m_items.empty())
     {
         // 1. 将当前的 Items 全部转移到垃圾桶 (TrashBin)
@@ -330,7 +322,6 @@ void Scene::clear(bool save)
         m_trashBin.insert(m_trashBin.end(), m_items.begin(), m_items.end());
     }
     m_items.clear();
-    disconnectItemSignals();
     emit contentChanged();
     if (save)
         markDirty();
@@ -342,15 +333,17 @@ void Scene::replaceSource(std::shared_ptr<SceneItem> item, std::shared_ptr<ISour
     if (!item)
         return;
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    if (auto oldSrc = item->getSource())
-    {
-        // 异步销毁旧源
-        SharedSourceManager::instance().releaseSourceAsync(oldSrc);
-    }
-
-    item->setSource(newSource);
+    if (std::find(m_items.begin(), m_items.end(), item) == m_items.end())
+        return;
+    auto oldSrc = item->getSource();
+    if (oldSrc == newSource)
+        return;
     if (m_isActive && newSource)
         newSource->retain();
+    item->setSource(newSource);
+    if (m_isActive && oldSrc)
+        oldSrc->release();
+    SharedSourceManager::instance().releaseSourceAsync(std::move(oldSrc));
 
     markDirty();
     emit contentChanged();

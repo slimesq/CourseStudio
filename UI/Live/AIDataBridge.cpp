@@ -24,6 +24,11 @@ void AIDataBridge::start(AIBridgeConfig const& config)
         return;
 
     m_config = config;
+    m_lastVideoSaveTime = -1;
+    m_videoOffsetMs = 0;
+    m_currentSecondFileName.clear();
+    m_currentAudioBasePts = 0;
+    m_audioMaxDstNbSamples = 0;
 
     // 创建目录
     QDir dir;
@@ -102,7 +107,11 @@ void AIDataBridge::pushVideo(
         return;
 
     // [策略] 采样控制：如果距离上次保存时间不足 Interval，直接丢弃，不进队列，节省内存
-    if (pts - m_lastVideoSaveTime < m_config.videoIntervalMs)
+    // 每个新合成器都从零计时。切换场景后延续同一次录制的采样时间线。
+    if (pts + m_videoOffsetMs < m_lastVideoSaveTime)
+        m_videoOffsetMs = m_lastVideoSaveTime + m_config.videoIntervalMs - pts;
+    pts += m_videoOffsetMs;
+    if (m_lastVideoSaveTime >= 0 && pts - m_lastVideoSaveTime < m_config.videoIntervalMs)
     {
         return;
     }

@@ -93,6 +93,7 @@ private:
 
     // > Recording
     QCheckBox* m_chkEnableRecord;
+    QCheckBox* m_chkKeepFile;
     QLineEdit* m_edtSavePath;
     QComboBox* m_cmbRecFormat;
     QComboBox* m_cmbRecEncoder;

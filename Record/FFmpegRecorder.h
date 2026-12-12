@@ -6,6 +6,7 @@
 #include <QImage>
 #include <QMutex>
 #include <QQueue>
+#include <QStringList>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -45,6 +46,8 @@ public:
 
     bool startRecord(RecorderConfig const& config);
     void stopRecord();
+    QStringList completedFiles();
+    bool isRecording() const { return m_isRecording.load(); }
 
     void updateAudioConfig(bool mixMic, bool mixSystem);
     void setAudioVolume(int sourceId, float volume);
@@ -72,7 +75,7 @@ private:
     void initNetwork();
     void cleanUp();
     void processVideo(VideoFrameData const& data);
-    void processAudio(bool isFadingOut);
+    void processAudio(bool draining);
 
     void emitPacket(AVPacket* pkt, bool isVideo);
     void encodeAndWriteVideo(AVFrame* frame);
@@ -88,7 +91,7 @@ private:
 
     // 动态调整 x264 码率的辅助函数
     void updateEncoderBitrate(int bitrate);
-    void checkFileSplit(bool isKeyFrame, int64_t currentVideoPts);
+    QString splitPathForPacket(AVPacket const* pkt);
 
 private:
     RecorderConfig m_config;
@@ -112,6 +115,7 @@ private:
     QMutex m_videoMutex;
     QMutex m_configMutex;
     QString m_nextSavePath;
+    QStringList m_completedFiles;
 
     std::unique_ptr<VideoEncoder> m_vEncoder;
     std::unique_ptr<AudioEncoder> m_aEncoder;
@@ -134,11 +138,6 @@ private:
     qint64 m_lastStatsTime = 0;
     uint64_t m_lastBytesSent = 0;
     int64_t m_lastFrameCount = 0;
-
-    // 自适应控制器
-    AdaptiveStreamController* m_adaptiveCtrl = nullptr;
-    long long m_frameIdx = 0;
-    QElapsedTimer m_elapsedTimer;
 
     int m_currentSplitIndex = 0;
     qint64 m_lastSplitTime = 0;

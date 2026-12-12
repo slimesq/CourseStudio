@@ -81,17 +81,10 @@ public:
         }
     }
 
-    // [Fix 4] 添加 addAudioData 接口，供 ScreenWindow::onAudioDataReceived 调用
-    void addAudioData(QByteArray const& data, int sampleRate, int channels)
+    void addAudioData(int sourceId, QByteArray const& data, int sampleRate, int channels)
     {
-        // 注意：由于 ScreenWindow 目前将麦克风和系统声音都发到同一个槽函数，
-        // 这里暂时统一推送到 SYSTEM 轨道。
-        // 如果需要区分，ScreenWindow 端需要区分调用，或者在这里增加 sourceId 参数。
         if (m_recorder)
-        {
-            // 默认推送到系统音频轨道，混音由 FFmpegRecorder 内部处理
-            m_recorder->pushAudioData(AUDIO_SOURCE_SYSTEM, data, sampleRate, channels);
-        }
+            m_recorder->pushAudioData(sourceId, data, sampleRate, channels);
     }
 
 private:

@@ -58,13 +58,12 @@ signals:
 
 private slots:
     void onLiveTimerUpdate();
-    void onAudioDataReceived(QByteArray const& data, int sampleRate, int channels);
+    void onAudioDataReceived(int sourceId, QByteArray const& data, int sampleRate, int channels);
 
     // [New] LiveService Callbacks
     void onRoomListFetched(bool success, QJsonArray const& list, QString const& msg);
     void onRoomDetailFetched(bool success, QJsonObject const& detail, QString const& msg);
     void onLiveStatusChanged(bool success, long long roomId, int status, QString const& msg);
-    void onRecordUploadFinished(bool success, QString const& url, QString const& msg);
 
     // [New] 直播异常状态查询回调
     void onLiveStatusFetched(bool success, QJsonObject const& statusData, QString const& msg);
@@ -106,10 +105,10 @@ private:
     // [New] 持有 AI 桥接器
     std::shared_ptr<AIDataBridge> m_aiBridge;
 
-    // [New] 记录本次直播录制的文件路径，用于后续上传和清理
-    QString m_lastRecordingPath;
-    bool m_shouldKeepRecord = false;
-    long long m_lastRoomId = 0;  // 记录房间ID用于上传
+    // 开始时固定本场的配置，停录后交给各自的上传任务。
+    bool m_shouldKeepRecord = true;
+    bool m_streaming = false;
+    long long m_recordingRoomId = 0;
 
     // [New] 异常检测定时器
     QTimer* m_statusPollTimer = nullptr;

@@ -9,7 +9,7 @@
 static int64_t g_AudioStartTime = 0;  // 全局静态变量，或通过 AppConfig 共享
 
 WasapiCapturer::WasapiCapturer(QObject* parent)
-    : QThread(parent), m_stopRequested(false), m_type(Microphone)
+    : QThread(parent), m_type(Microphone)
 {
 }
 
@@ -22,7 +22,7 @@ WasapiCapturer::~WasapiCapturer()
 
 void WasapiCapturer::stop()
 {
-    m_stopRequested = true;
+    requestInterruption();
 }
 
 void WasapiCapturer::setDevice(QString const& deviceId, DeviceType type)
@@ -178,11 +178,10 @@ void WasapiCapturer::run()
     }
 
     m_audioClient->Start();
-    m_stopRequested = false;
     qDebug() << "[Wasapi] Capture Started. Device:" << (m_type == Microphone ? "Mic" : "Sys")
              << "Channels:" << m_mixFormat->nChannels << "Rate:" << m_mixFormat->nSamplesPerSec;
 
-    while (!m_stopRequested)
+    while (!isInterruptionRequested())
     {
         UINT32 packetLength = 0;
         HRESULT hr = m_captureClient->GetNextPacketSize(&packetLength);

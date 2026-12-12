@@ -1,6 +1,7 @@
 // AppConfig.cpp
 #include "AppConfig.h"
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>  // [New] Added for JSON Array
@@ -228,8 +229,8 @@ void AppConfig::parseStreaming(QJsonObject const& root)
         c.keyframeIntervalSec = root["gop"].toInt(2);
     if (root.contains("preset"))
         c.preset = root["preset"].toString("p4");
-    // 默认为 CBR
-    c.rateControl = RateControlMode::CBR;
+    c.rateControl = root["rc"].toString().toLower() == "vbr" ? RateControlMode::VBR
+                                                            : RateControlMode::CBR;
 }
 
 void AppConfig::parseRecording(QJsonObject const& root)
@@ -248,6 +249,14 @@ void AppConfig::parseRecording(QJsonObject const& root)
     if (root.contains("keepFile"))
         c.keepFile = root["keepFile"].toBool();
 
+    c.bitrateKbps = root["bitrate"].toInt(c.bitrateKbps);
+    c.autoFileSplit = root["autoFileSplit"].toBool(c.autoFileSplit);
+    c.fileSplitDurationMin = root["fileSplitDurationMin"].toInt(c.fileSplitDurationMin);
+    c.format = root["format"].toString(QFileInfo(c.pathOrUrl).suffix().toLower());
+    if (c.format.isEmpty())
+        c.format = "mp4";
+    c.preset = root["preset"].toString(c.preset);
+
     QString rc = root["rc"].toString("cqp").toLower();
     if (rc == "vbr")
         c.rateControl = RateControlMode::VBR;
@@ -262,6 +271,8 @@ void AppConfig::parseAudio(QJsonObject const& root)
     if (root.isEmpty())
         return;
     auto& c = m_recorderConfig.audio;
+    m_recorderConfig.mixMicrophone = root["mixMicrophone"].toBool(true);
+    m_recorderConfig.mixSystemAudio = root["mixSystemAudio"].toBool(true);
     if (root.contains("micVol"))
         c.micVolume = (float)root["micVol"].toDouble(1.0);
     if (root.contains("sysVol"))
@@ -276,7 +287,7 @@ QJsonObject AppConfig::serializeAI() const
     auto& c = m_recorderConfig.ai;
     obj["enable"] = c.enable;
     obj["fps"] = c.sampleFps;
-    obj["merge"] = c.storageMode;
+    obj["storageMode"] = c.storageMode;
     obj["dir"] = c.saveDirName;
     obj["audioDuration"] = c.audioSplitDuration;
     return obj;
@@ -298,8 +309,8 @@ void AppConfig::parseAI(QJsonObject const& root)
     else if (root.contains("merge"))
     {
         // 兼容旧配置：如果旧的 merge 为 true，对应模式 1 (SingleStream)
-        bool merge = root["merge"].toBool();
-        c.storageMode = merge ? 1 : 2;
+        const auto merge = root["merge"];
+        c.storageMode = merge.isBool() ? (merge.toBool() ? 1 : 2) : merge.toInt(2);
     }
     else
     {
@@ -388,6 +399,9 @@ QJsonObject AppConfig::serializeTranscode(TranscodeConfig const& cfg) const
     obj["targets"] = QJsonArray();
     // Recording 模式下仍使用单路径
     obj["path"] = cfg.pathOrUrl;
+    obj["format"] = cfg.format;
+    obj["autoFileSplit"] = cfg.autoFileSplit;
+    obj["fileSplitDurationMin"] = cfg.fileSplitDurationMin;
     if (cfg.rateControl == RateControlMode::CBR)
         obj["rc"] = "cbr";
     else if (cfg.rateControl == RateControlMode::VBR)
@@ -403,6 +417,8 @@ QJsonObject AppConfig::serializeTranscode(TranscodeConfig const& cfg) const
 QJsonObject AppConfig::serializeAudio() const
 {
     QJsonObject obj;
+    obj["mixMicrophone"] = m_recorderConfig.mixMicrophone;
+    obj["mixSystemAudio"] = m_recorderConfig.mixSystemAudio;
     obj["micVol"] = m_recorderConfig.audio.micVolume;
     obj["sysVol"] = m_recorderConfig.audio.sysVolume;
     obj["bitrate"] = m_recorderConfig.audio.bitrate;
@@ -434,8 +450,10 @@ void AppConfig::setRecording(TranscodeConfig const& cfg)
 {
     m_recorderConfig.recording = cfg;
 }
-void AppConfig::setAudio(AudioConfig const& cfg)
+void AppConfig::setAudio(AudioConfig const& cfg, bool mixMicrophone, bool mixSystemAudio)
 {
+    m_recorderConfig.mixMicrophone = mixMicrophone;
+    m_recorderConfig.mixSystemAudio = mixSystemAudio;
     m_recorderConfig.audio = cfg;
 }
 

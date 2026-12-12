@@ -3,6 +3,8 @@
 #include "AppConfig.h"
 #include <QApplication>
 #include <QScreen>
+#include <QSignalBlocker>
+#include <QMessageBox>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <wrl/client.h>
@@ -316,9 +318,6 @@ QWidget* RecordSettingsDialog::createOutputTab()
     streamLayout->setContentsMargins(15, 15, 15, 15);
 
     m_chkEnableStream = new QCheckBox("启用推流功能");
-    m_chkEnableStream->setChecked(true);
-    m_chkEnableStream->setEnabled(false);
-    m_chkEnableStream->setToolTip("直播模式下必须开启推流");
     streamLayout->addWidget(m_chkEnableStream);
 
     m_listPushTargets = new QListWidget();
@@ -391,7 +390,8 @@ QWidget* RecordSettingsDialog::createOutputTab()
     recLayout->setContentsMargins(15, 15, 15, 15);
     recLayout->setLabelAlignment(Qt::AlignRight);
 
-    m_chkEnableRecord = new QCheckBox("录制文件是否保留");
+    m_chkEnableRecord = new QCheckBox("启用本地录制");
+    m_chkKeepFile = new QCheckBox("上传成功后保留本地录像");
 
     QHBoxLayout* pathLayout = new QHBoxLayout();
     m_edtSavePath = new QLineEdit();
@@ -451,6 +451,7 @@ QWidget* RecordSettingsDialog::createOutputTab()
     applySpinStyle(m_spnRecBitrate);
 
     recLayout->addRow(m_chkEnableRecord);
+    recLayout->addRow(m_chkKeepFile);
 
     auto addRecRow = [&](QString label, QWidget* field) {
         QLabel* lbl = new QLabel(label);
@@ -556,7 +557,7 @@ QWidget* RecordSettingsDialog::createAdvancedTab()
     m_cmbStreamRateControl->addItem("VBR (Variable)", (int)RateControlMode::VBR);
     applyComboStyle(m_cmbStreamRateControl);
     m_cmbStreamPreset = new SafeComboBox();
-    m_cmbStreamPreset->addItems({"veryfast", "faster", "fast", "medium", "slow"});
+    m_cmbStreamPreset->addItems({"veryfast", "faster", "fast", "medium", "slow", "p4"});
     applyComboStyle(m_cmbStreamPreset);
     m_cmbRecRateControl = new SafeComboBox();
     m_cmbRecRateControl->addItem("CBR", (int)RateControlMode::CBR);
@@ -683,6 +684,7 @@ void RecordSettingsDialog::populateEncoders(QComboBox* box)
 {
     box->addItem("Software (x264)", "libx264");
     box->addItem("Hardware (NVIDIA NVENC)", "h264_nvenc");
+    box->addItem("Hardware (NVIDIA HEVC)", "hevc_nvenc");
     box->addItem("Hardware (AMD AMF)", "h264_amf");
     box->addItem("Hardware (Intel QSV)", "h264_qsv");
 }
@@ -698,6 +700,50 @@ void RecordSettingsDialog::loadFromConfig()
     isUpdating = true;
 
     RecorderConfig c = AppConfig::instance()->getRecorderConfig();
+
+    auto selectData = [](QComboBox* box, QVariant const& value) {
+        int index = box->findData(value);
+        if (index < 0)
+        {
+            box->addItem(value.toString(), value);
+            index = box->count() - 1;
+        }
+        box->setCurrentIndex(index);
+    };
+    auto selectText = [](QComboBox* box, QString const& value) {
+        if (box->findText(value) < 0)
+            box->addItem(value);
+        box->setCurrentText(value);
+    };
+    auto resolution = [](QSize size) {
+        return QString("%1x%2").arg(size.width()).arg(size.height());
+    };
+
+    m_cmbBaseRes->setCurrentText(resolution(c.base.baseResolution));
+    m_cmbOutputRes->setCurrentText(resolution(c.base.outputResolution));
+    selectText(m_cmbFps, QString::number(c.base.fps));
+    selectData(m_cmbDownscaleFilter, int(c.base.downscaleFilter));
+    m_chkEnableStream->setChecked(c.streaming.enable);
+    selectData(m_cmbStreamEncoder, c.streaming.encoderName);
+    selectData(m_cmbStreamRateControl, int(c.streaming.rateControl));
+    selectText(m_cmbStreamPreset, c.streaming.preset);
+    m_spnStreamBitrate->setValue(c.streaming.bitrateKbps);
+    m_spnKeyframeInt->setValue(c.streaming.keyframeIntervalSec);
+
+    m_chkEnableRecord->setChecked(c.recording.enable);
+    m_chkKeepFile->setChecked(c.recording.keepFile);
+    const QSignalBlocker blockFormat(m_cmbRecFormat);
+    selectText(m_cmbRecFormat, c.recording.format.toLower());
+    m_edtSavePath->setText(c.recording.pathOrUrl);
+    selectData(m_cmbRecEncoder, c.recording.encoderName);
+    selectData(m_cmbRecRateControl, int(c.recording.rateControl));
+    m_spnRecBitrate->setValue(c.recording.bitrateKbps);
+    m_spnRecQuality->setValue(c.recording.qualityLevel);
+    m_chkMixMic->setChecked(c.mixMicrophone);
+    m_chkMixSys->setChecked(c.mixSystemAudio);
+    m_spnAudioBitrate->setValue(c.audio.bitrate / 1000);
+    m_chkShowViewers->setChecked(c.showViewerPanel);
+    m_chkShowMessages->setChecked(c.showMessagePanel);
 
     m_chkEnableAI->setChecked(c.ai.enable);
     m_spnAIFps->setValue(c.ai.sampleFps);
@@ -720,7 +766,6 @@ void RecordSettingsDialog::loadFromConfig()
     m_cmbAIStorageMode->setEnabled(c.ai.enable);
     m_chkAutoSplit->setChecked(c.recording.autoFileSplit);
     m_spnSplitTime->setValue(c.recording.fileSplitDurationMin);
-    m_chkEnableRecord->setChecked(c.recording.keepFile);
 
     // 详细审计
     qInfo() << "[UI_AUDIT] RE-LOADING UI. Targets in memory:" << c.streaming.pushTargets.size();
@@ -859,11 +904,21 @@ void RecordSettingsDialog::onRemovePushTarget()
 void RecordSettingsDialog::saveAndAccept()
 {
     RecorderConfig c = getUIConfig();
+    if (!c.streaming.enable && !c.recording.enable)
+    {
+        QMessageBox::warning(this, "配置错误", "请至少开启本地录制或网络推流。");
+        return;
+    }
+    if (c.recording.enable && c.recording.pathOrUrl.isEmpty())
+    {
+        QMessageBox::warning(this, "配置错误", "请选择本地录像的保存路径。");
+        return;
+    }
 
     AppConfig::instance()->setVideoBase(c.base);
     AppConfig::instance()->setStreaming(c.streaming);
     AppConfig::instance()->setRecording(c.recording);
-    AppConfig::instance()->setAudio(c.audio);
+    AppConfig::instance()->setAudio(c.audio, c.mixMicrophone, c.mixSystemAudio);
     AppConfig::instance()->setAIConfig(c.ai);
 
     // UI Panel Settings
@@ -875,7 +930,7 @@ void RecordSettingsDialog::saveAndAccept()
 
 RecorderConfig RecordSettingsDialog::getUIConfig() const
 {
-    RecorderConfig c;
+    RecorderConfig c = AppConfig::instance()->getRecorderConfig();
 
     auto parseRes = [](QString const& s) {
         QStringList parts = s.split('x');
@@ -887,44 +942,11 @@ RecorderConfig RecordSettingsDialog::getUIConfig() const
     // Video
     c.base.baseResolution = parseRes(m_cmbBaseRes->currentText());
     c.base.outputResolution = parseRes(m_cmbOutputRes->currentText());
-    c.base.fps = m_cmbFps->currentText().toInt();
+    c.base.fps = m_cmbFps->currentText().toDouble();
     c.base.downscaleFilter = (DownscaleFilter)m_cmbDownscaleFilter->currentData().toInt();
 
     // Streaming
-    c.streaming.enable = true;
-
-    // 1. 获取当前选中的格式 (mp4, mkv, flv, mov)
-    QString selectedFormat = m_cmbRecFormat->currentText().toLower();
-
-    // 2. 获取当前的路径
-    QString rawPath = m_edtSavePath->text();
-
-    // 3. [关键修复] 强制修正文件后缀名
-    if (!rawPath.isEmpty())
-    {
-        QFileInfo fi(rawPath);
-        QString currentExt = fi.suffix().toLower();
-
-        // 如果当前后缀与选中格式不一致，或者没有后缀
-        if (currentExt != selectedFormat)
-        {
-            // 如果原来没有后缀，直接追加
-            if (currentExt.isEmpty())
-            {
-                rawPath += "." + selectedFormat;
-            }
-            // 如果原来有后缀，替换掉
-            else
-            {
-                // left 截取到最后一个点之前，然后拼接新后缀
-                rawPath = rawPath.left(rawPath.lastIndexOf('.')) + "." + selectedFormat;
-            }
-        }
-    }
-
-    c.recording.pathOrUrl = rawPath;      // 存入修正后的路径
-    c.recording.format = selectedFormat;  // 存入格式字符串 (虽然底层主要看后缀，但存下来保持一致)
-
+    c.streaming.enable = m_chkEnableStream->isChecked();
     c.streaming.pushTargets.clear();
     if (!m_tempPushTargets.isEmpty())
     {
@@ -936,9 +958,9 @@ RecorderConfig RecordSettingsDialog::getUIConfig() const
 
             PushTarget t = m_tempPushTargets[i];
 
-            // 注意：占位符 Item 可能没有 CheckBox，但因为这里有 isEmpty 判断，逻辑是安全的
+            // 云端只读条目没有复选框，保留服务器下发的启用状态。
             QListWidgetItem* uiItem = m_listPushTargets->item(i);
-            if (uiItem)
+            if (uiItem && uiItem->flags().testFlag(Qt::ItemIsUserCheckable))
             {
                 t.enable = (uiItem->checkState() == Qt::Checked);
             }
@@ -950,19 +972,27 @@ RecorderConfig RecordSettingsDialog::getUIConfig() const
     c.streaming.rateControl = (RateControlMode)m_cmbStreamRateControl->currentData().toInt();
     c.streaming.bitrateKbps = m_spnStreamBitrate->value();
     c.streaming.keyframeIntervalSec = m_spnKeyframeInt->value();
-    c.streaming.preset = m_cmbStreamPreset->currentData().toString();
+    c.streaming.preset = m_cmbStreamPreset->currentText();
 
     // Recording
-    c.recording.enable = true;
-    c.recording.pathOrUrl = m_edtSavePath->text();
-    c.recording.format = m_cmbRecFormat->currentText();
+    c.recording.enable = m_chkEnableRecord->isChecked();
+    c.recording.format = m_cmbRecFormat->currentText().toLower();
+    QString path = m_edtSavePath->text().trimmed();
+    if (!path.isEmpty())
+    {
+        const QString suffix = QFileInfo(path).suffix();
+        if (!suffix.isEmpty())
+            path.chop(suffix.size() + 1);
+        path += "." + c.recording.format;
+    }
+    c.recording.pathOrUrl = path;
     c.recording.encoderName = m_cmbRecEncoder->currentData().toString();
     c.recording.rateControl = (RateControlMode)m_cmbRecRateControl->currentData().toInt();
     c.recording.qualityLevel = m_spnRecQuality->value();
     c.recording.bitrateKbps = m_spnRecBitrate->value();
     c.recording.autoFileSplit = m_chkAutoSplit->isChecked();
     c.recording.fileSplitDurationMin = m_spnSplitTime->value();
-    c.recording.keepFile = m_chkEnableRecord->isChecked();
+    c.recording.keepFile = m_chkKeepFile->isChecked();
 
     // Audio
     c.mixMicrophone = m_chkMixMic->isChecked();
