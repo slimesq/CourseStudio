@@ -8,21 +8,11 @@
 
 **这条日志能证明程序拿到了第一帧吗？如果只能设一个断点，应该停在哪里？**
 
-这一讲跟踪一帧画面怎样从摄像头读取器传到合成器。即使没有摄像头，也能用文末的四轮实验观察取到帧后，程序还要做什么才能得到纹理视图。
+有摄像头时，直接在主程序里追踪读取器和回调。没有摄像头时，可以用文末脚本给回调传入不同的帧，检查哪一轮能拿到可用于合成的纹理视图。
 
 ## 二、核心知识
 
-### 1. 启动成功和取帧成功有什么区别？
-
-在 ECloudAssistant 中，`AVDEMuxer::Open()` 创建读包线程后就返回 `true`。读包线程还要调用 `FetchStreamInfo()` 查询流信息。CourseStudio 的 `CameraCapture::start()` 也把设备初始化交给工作线程。
-
-在 ENET 的 `TcpConnection::HandleRead()` 中，收到可读通知后还要检查 `Read()` 的返回值。摄像头也一样。即使收到了 `FrameArrived` 通知，回调中的 [TryAcquireLatestFrame()](https://learn.microsoft.com/zh-cn/uwp/api/windows.media.capture.frames.mediaframereader.tryacquirelatestframe?view=winrt-26100) 仍可能返回空。
-
-**本讲的“首帧”指这次启动后，回调第一次取得的非空帧引用。** 如果摄像头已经产生了多帧，读取器可能直接返回其中最新的一帧。
-
-### 2. 怎样判断采集进度？
-
-以新建的摄像头源首次启动为例。
+在 ECloudAssistant 中，`AVDEMuxer::Open()` 返回成功时，读包线程可能还在查询流信息。CourseStudio 也把摄像头初始化交给了工作线程。以新建的摄像头源为例，下面五项需要分别确认。
 
 | 检查项 | 判断依据 | 能确认什么 |
 | --- | --- | --- |
@@ -32,7 +22,7 @@
 | 4. 保存数据 | 本次回调执行了 `m_hasNewFrame = true` | 已保存像素或纹理引用 |
 | 5. 取得视图 | `getTexture()` 返回非空的着色器资源视图（SRV） | 有视图可用，可能沿用了旧视图 |
 
-**开头的日志只能确认读取器已启动。** 要判断是否取得首帧，看第 3 项。要判断预览是否刷新，还要检查合成后的画面是否送到了界面。
+**开头的日志只能确认读取器已启动。** 收到 `FrameArrived` 通知后，[TryAcquireLatestFrame()](https://learn.microsoft.com/zh-cn/uwp/api/windows.media.capture.frames.mediaframereader.tryacquirelatestframe?view=winrt-26100) 仍可能返回空值。这里把回调第一次取到的非空帧称为首帧。读取器会取最新的帧，摄像头此前可能已经产生了多帧。
 
 ## 三、项目源码分析
 
@@ -62,11 +52,11 @@ FrameSources() 选择帧源
 
 | 日志编号 | 设备访问方式 | 采集格式 |
 | --- | --- | --- |
-| `Strategy 0` | 共享只读 | 查询支持的格式，选中目标格式后才会设置 |
+| `Strategy 0` | 共享只读 | 查询支持的格式，当前实现没有选中目标格式 |
 | `Strategy 1` | 共享只读 | 跳过格式设置 |
 | `Strategy 2` | 独占控制 | 跳过格式设置 |
 
-第一种策略的注释提到了 NV12 和 1920 × 1080，但 `targetFormat` 始终为空，所以前两种策略都跳过了 `SetFormatAsync()`。实际分辨率要看位图或纹理的尺寸。
+策略 0 的注释提到了 NV12 和 1920 × 1080，但 `targetFormat` 始终为空，三种策略都没有执行 `SetFormatAsync()`。实际分辨率要看位图或纹理的尺寸。
 
 调用 [StartAsync()](https://learn.microsoft.com/en-us/uwp/api/windows.media.capture.frames.mediaframereader.startasync?view=winrt-26100) 后，工作线程用 `.get()` 等待启动结果。找到下面的 `break`，就能看出何时停止尝试。
 
@@ -108,8 +98,8 @@ auto surface = frame.VideoMediaFrame().Direct3DSurface();
 
 | 路径 | 满足什么条件 | 回调保存什么 |
 | --- | --- | --- |
-| 直接使用 GPU 纹理 | `cvEnabled` 为假，有 `surface`，且 `GetInterface()` 成功取得非空纹理 | 将纹理引用保存到 `m_gpuTexture` |
-| 通过 CPU 处理像素 | 未直接保存 GPU 纹理，成功取得位图并访问其缓冲区 | 将像素逐行复制到 `m_pixelBuffer` |
+| CPU 逐行复制（主程序默认） | 未直接保存 GPU 纹理，成功取得位图并访问其缓冲区 | 将像素逐行复制到 `m_pixelBuffer` |
+| GPU 纹理引用 | `cvEnabled` 为假，有 `surface`，且 `GetInterface()` 成功取得非空纹理 | 将纹理引用保存到 `m_gpuTexture` |
 
 构造函数调用了 `setCvEffectEnabled(true)`，所以默认走 CPU 路径。[CameraSettingsDialog.cpp](../../VFX/CameraSettingsDialog.cpp) 通过 `setEffectEnabled()` 控制单个特效。关闭界面滤镜不会关闭采集器的 OpenCV 总开关。
 
@@ -121,14 +111,15 @@ CPU 路径先取 `SoftwareBitmap()`。如果没有位图但有图面，就调用
 
 ### 1. 没有摄像头，怎样验证取帧后的处理逻辑？
 
-文末脚本用 `InputFrame` 模拟 `TryAcquireLatestFrame()` 的返回值，连续四次调用同一个摄像头源的 `onFrameArrived()`。实验保留了项目的空帧判断、位图处理和视图创建逻辑，跳过了摄像头初始化、读取器启动和预览绘制。
+文末脚本用 `InputFrame` 模拟 `TryAcquireLatestFrame()` 的返回值，依次调用同一个摄像头源的 `onFrameArrived()`。实验保留空帧判断、位图处理和视图创建逻辑，跳过摄像头初始化、读取器启动和预览绘制。
 
 先根据输入做个判断。**哪一轮首次取到非空帧？哪一轮首次拿到视图？**
 
 1. 传入空帧（`empty`）。
 2. 构造一个既没有图面也没有位图的非空帧（`no-data`）。
 3. 提供一张 2 × 2 的 BGRA 位图（`bitmap`）。
-4. 调用 `markFrameProcessed()` 清除新帧标志，再传入空帧（`empty`）。
+4. 直接传入空帧（`before`），观察上一次保存的数据和标志。
+5. 调用 `markFrameProcessed()` 清除新帧标志，再次传入空帧（`after`）。
 
 `got` 表示本轮是否通过空帧检查，`bytes` 和 `flag` 分别是回调结束时的缓冲区字节数和新帧标志。脚本每轮都调用 `getTexture()`，返回的视图非空时 `srv` 为 1。
 
@@ -138,29 +129,23 @@ CPU 路径先取 `SoftwareBitmap()`。如果没有位图但有图面，就调用
 empty    got=0 bytes=0 flag=0 srv=0
 no-data  got=1 bytes=0 flag=0 srv=0
 bitmap   got=1 bytes=16 flag=1 srv=1
-empty    got=0 bytes=16 flag=0 srv=1
+before   got=0 bytes=16 flag=1 srv=1
+after    got=0 bytes=16 flag=0 srv=1
 All checks passed
 ```
 
 **第 2 轮首次取得非空帧引用，第 3 轮才成功保存像素并创建纹理视图。** 第 2 轮没有可用的位图，回调在第二个 `if (!bitmap)` 处返回。第 3 轮的 4 个像素各占 4 字节，合计 16 字节。
 
-第 1 轮和第 4 轮都没有取到帧，为什么只有第 4 轮的 `srv` 是 1？看 `getTexture()` 里 CPU 路径的第一条判断。
+第 1、4、5 轮都没有取到帧，为什么后两轮能返回视图？看 `getTexture()` 中 CPU 路径的第一条判断。
 
 ```cpp
 if (!m_isDirty && m_cpuSrv)
     return m_cpuSrv;
 ```
 
-第 3 轮的 `getTexture()` 创建视图后清除了 `m_isDirty`。第 4 轮的空帧没有改写像素，`getTexture()` 直接返回原来的 `m_cpuSrv`。脚本也核对了两轮的视图指针，二者相同。
+第 3 轮创建视图后，`getTexture()` 清除了 `m_isDirty`。两次空帧都没改写像素，因此后两轮返回的都是缓存的 `m_cpuSrv`。脚本会对照三次调用的视图指针。
 
-**第 4 轮的 `flag` 为什么变成了 0？** 对照实验保留前三轮，只在第 4 轮前跳过 `markFrameProcessed()`，并把该轮的预期标志改为 1。
-
-| 第 4 轮传入空帧前的操作 | `got` | `bytes` | `flag` | `srv` |
-| --- | :---: | ---: | :---: | :---: |
-| 调用 `markFrameProcessed()`（原脚本） | 0 | 16 | 0 | 1 |
-| 跳过这次调用（对照实验） | 0 | 16 | 1 | 1 |
-
-和单元 14 一样，**空帧不会主动清除新帧标志。** 两次都能取到旧视图，所以仅凭 `srv=1` 也无法判断本轮有没有新画面。
+**`before` 和 `after` 只差一次 `markFrameProcessed()`。** `flag` 从 1 变成 0，是这次调用清除了通知。空帧本身既不清除标志，也不删除旧视图。
 
 ### 2. 有摄像头，怎样定位预览没有画面的原因？
 
@@ -196,7 +181,7 @@ if (!m_isDirty && m_cpuSrv)
 2. 不矛盾。断点命中时刚通过空帧检查，还没有保存本帧数据。即使继续执行，也可能像实验第 2 轮那样，因缺少位图和图面而提前返回。
 3. 采集器的 `m_enableCvEffect` 必须为假，`GetInterface()` 还要成功取得非空纹理。界面滤镜的开关只控制对应的特效。
 
-## 选读　离线实验脚本
+## 选读　用模拟输入区分首帧和首个可用视图
 
 在 **CourseStudio 仓库根目录** 打开 x64 开发者 PowerShell，复制整个代码块运行。沿用单元 00 的 MSVC、Windows SDK、CMake、Ninja、Qt 6 和 OpenCV 调试环境。脚本优先使用已有的 `$qt`、`$opencv`，其次读取 `CMakeUserPresets.json` 中的 `local-dependencies` 预设，缺少路径时会提示输入。
 
@@ -299,9 +284,11 @@ int check()
     Bitmap pixels(BitmapPixelFormat::Bgra8, 2, 2, BitmapAlphaMode::Ignore);
     if (!run("bitmap", true, pixels, 16, true, true)) return 4;
     auto saved = cam.m_cpuSrv;
+    if (!run("before", false, nullptr, 16, true, true)) return 5;
+    if (!saved || saved.Get() != cam.m_cpuSrv.Get()) return 7;
     cam.markFrameProcessed();
-    if (!run("empty", false, nullptr, 16, false, true)) return 5;
-    if (!saved || saved.Get() != cam.m_cpuSrv.Get()) return 6;
+    if (!run("after", false, nullptr, 16, false, true)) return 6;
+    if (saved.Get() != cam.m_cpuSrv.Get()) return 7;
     std::puts("All checks passed");
     return 0;
 }
@@ -330,4 +317,4 @@ try {
 }
 ```
 
-**如果程序运行后没有输出 `All checks passed`**，先看程序返回的退出码。1 表示创建 D3D11 软件设备失败，2～5 分别对应第 1～4 轮的输出不符合预期，6 表示第 3 轮和第 4 轮缓存的视图没有通过指针核对。
+**若未输出 `All checks passed`，可根据退出码定位。** 1 表示创建 D3D11 软件设备失败，2～6 分别对应第 1～5 轮的输出不符合预期，7 表示第 3～5 轮的视图指针不一致。

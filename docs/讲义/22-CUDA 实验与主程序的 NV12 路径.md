@@ -4,26 +4,22 @@
 
 ## 一、要解决什么问题
 
-上一讲读过 [CudaKernels.cu](../../Cuda/CudaKernels.cu) 里的提亮核函数。同一个文件里的 `bgraToNv12Kernel()` 负责把 BGRA 转成 NV12。修改它的取色方式后重新编译 CourseStudio，录制的画面会跟着变吗？
+[CudaKernels.cu](../../Cuda/CudaKernels.cu) 里的 `bgraToNv12Kernel()` 和 D3D11 着色器都能把 BGRA 转成 NV12。修改 CUDA 核函数、重新构建主程序后，录制画面会跟着变吗？
 
 1. **录制时，合成器实际调用哪个转换函数？**
 2. **在同一个 2 × 2 区域内移动红点，为什么一种实现的 UV 会变，另一种却不变？**
 
-先查构建目标和调用点，再用一张 4 × 2 的图验证取色方式。两项练习都不需要 NVIDIA 显卡。
+只跟踪录制流程时，查清构建目标和画布的调用路径即可。想比较两种算法，再做 4 × 2 红点实验。两项都不需要 NVIDIA 显卡，也无需先学 CUDA。
 
 ## 二、核心知识
 
 ### 1. 怎么判断一段代码是否参与录制？
 
-ECloudAssistant 有两个 `main.cpp`，但 CMake 排除了 `Net` 目录下的演示入口。在 CourseStudio 里也可以分三步判断。
-
-1. 看构建目标，确认哪些源文件编入了 `CourseStudio`。
-2. 找到调用点，确认合成器把画布传给了哪个函数。
-3. 在调用处设断点，确认当前帧是否进入了转换分支。
+沿用 ECloudAssistant 里排除演示入口的读法，先查构建目标，再看谁把画布交给转换函数。能运行调试版时，最后用断点确认当前帧是否进入了转换分支。
 
 ### 2. 怎样用一张图分辨两种取色方式？
 
-[DXGI_FORMAT_NV12](https://learn.microsoft.com/en-us/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format) 要求宽高都是偶数。这次沿用单元 10 的 4 × 2 画布，把它分成左右两个 2 × 2 区域。每个像素都有一个 Y 值，每个区域共用一对 U、V。坐标从左上角的 `(0, 0)` 开始。
+[DXGI_FORMAT_NV12](https://learn.microsoft.com/en-us/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format) 要求宽高都是偶数。将 4 × 2 的画布分成左右两个 2 × 2 区域。每个像素都有一个 Y 值，每个区域共用一对 U、V。坐标从左上角的 `(0, 0)` 开始。
 
 ```text
 红 黑 │ 黑 黑
@@ -50,7 +46,7 @@ git grep -n -E 'convertRGBtoNV12|convertToNV12|launchBgraToNv12|bgraToNv12Kernel
 | `convertToNV12()` | [CudaAccelerator.h](../../Cuda/CudaAccelerator.h) 中只有声明，当前项目没有对应的定义 |
 | `launchBgraToNv12()` | 这个函数通过 `<<<...>>>` 启动 `bgraToNv12Kernel()`，但主程序没有调用 `launchBgraToNv12()` |
 
-**当前录制路径调用的是 `DX11Context::convertRGBtoNV12()`。** 单独修改 CUDA 核函数不会改变录制画面。
+**录制时，`renderLoop()` 通过 `convertToYUVAndDownload()` 调用 `DX11Context::convertRGBtoNV12()`。** 单独修改 CUDA 核函数不会改变录制画面。
 
 ### 2. D3D11 怎样生成一对 UV？
 
@@ -77,13 +73,13 @@ downloadNV12ToCallback();
 | `m_rtvY` | 4 × 2 | 一个 Y，1 字节 | 8 × 1 = 8 |
 | `m_rtvUV` | 2 × 1 | 一对 U、V，2 字节 | 2 × 2 = 4 |
 
-本例选择双线性采样（`Bilinear`）。在 `PS_RGB_to_UV_Bilinear()` 中找到 `tex.Sample(samLinear, input.tex)`。输入画布和 Y 平面同尺寸，UV 视口的宽高各减半，所以每个 UV 采样点恰好位于四个源像素的正中间。此时四个像素的权重都是 `1/4`，着色器用平均后的 RGB 计算 U 和 V。
+**实验指定双线性采样（`Bilinear`），主程序的配置默认值是 `Lanczos`。** 先按实验设置看 `PS_RGB_to_UV_Bilinear()` 里的 `tex.Sample(samLinear, input.tex)`。输入画布和 Y 平面同尺寸，UV 视口的宽高各减半，每个 UV 采样点恰好位于四个源像素的正中间。四个像素的权重各为 `1/4`，着色器用平均后的 RGB 计算 U 和 V。
 
 最后，`downloadNV12ToCallback()` 将 NV12 纹理复制到暂存纹理。映射成功后，它去掉行尾填充，通过 `yuvFrameReady` 发出紧密排列的 12 字节数据。
 
 ### 3. CUDA 核函数取的是哪个像素？
 
-回到 `bgraToNv12Kernel()`。每个有效线程只读自己负责的像素 `src[srcOffset]`。下面保留写入位置的计算，省略颜色公式。
+在 `bgraToNv12Kernel()` 中，一个有效线程负责一个像素 `(x, y)`，只读取该像素的 BGRA 值。下面保留写入位置的计算，省略颜色公式。
 
 ```cpp
 dstY[y * dstPitchY + x] = Y;
@@ -100,13 +96,13 @@ if (x % 2 == 0 && y % 2 == 0) {
 
 为什么列偏移直接加 `x`？每两个像素对应一对 UV，每对占两字节，所以列偏移是 `(x ÷ 2) × 2 = x`。
 
-在 ENET 的 `RtmpChunk::ParseChunkBody()` 中，`rtmp_msg.index` 从消息体开头算起。这里也要先找准起点。**`dstUV` 已经指向 UV 平面**，右侧一对写到 `dstUV[2]` 和 `dstUV[3]`。从紧密排列的整帧开头算，才需要加上 Y 平面的 8 字节，得到偏移 10 和 11。
+`dstUV` 已指向 UV 平面的起点，右侧一对写到 `dstUV[2]` 和 `dstUV[3]`。从紧密排列的整帧开头算，才需要加上 Y 平面的 8 字节，得到偏移 10 和 11。
 
 ## 四、实践验证
 
 ### 1. 从输出值区分采样方式和颜色配置
 
-先预测左右两对 UV 是否相同，再对照下表。文末脚本在 CPU 上逐像素执行 CUDA 核函数中的计算，再运行项目的 D3D11 代码。D3D11 固定使用 `Rec709`、`Limited` 和 `Bilinear`，与单元 10 的实验一致。
+先预测左右两对 UV 是否相同，再对照下表。文末脚本用 **CPU 模拟 CUDA 核函数**的逐像素计算，D3D11 一侧则实际调用项目代码进行转换和读回。D3D11 固定使用 `Rec709`、`Limited` 和 `Bilinear`。这个实验可以核对像素，无法比较两种 GPU 实现的速度。
 
 | 转换方式 | 红色的 Y | 黑色的 Y | 左侧 UV | 右侧 UV |
 | --- | ---: | ---: | --- | --- |
@@ -116,7 +112,7 @@ if (x % 2 == 0 && y % 2 == 0) {
 **先在同一行比较左右两对 UV，判断取色方式。**
 
 - CUDA 算法取左上角。左侧纯红的 `U = 128 − 0.1687 × 255 ≈ 84.98`，`V = 128 + 0.5 × 255 = 255.5`。转成 `uint8_t` 时舍去小数，得到 `(84, 255)`。右侧是黑色，U 和 V 都是 128。
-- D3D11 在本例中对四个像素等权采样。单元 10 测得纯红的 V 为 240。同一配置下，黑色的 V 为 128。用这两个值验算，左右两边的 V 都是 `(240 + 3 × 128) ÷ 4 = 156`。
+- D3D11 在本例中对四个像素等权采样。同一配置下，纯红的 V 为 240，黑色的 V 为 128。左右两边的 V 都是 `(240 + 3 × 128) ÷ 4 = 156`。
 
 **再比较同一种颜色的 Y，看看转换系数和取值范围的影响。**
 

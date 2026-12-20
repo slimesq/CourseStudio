@@ -4,7 +4,7 @@
 
 ## 一、要解决什么问题
 
-单元 16 讲到摄像头回调把位图逐行复制到 `m_pixelBuffer`。这次往前看一步，弄清 OpenCV 在哪里修改像素，以及回调最终复制了哪幅画面。
+在主程序中，摄像头回调先让 OpenCV 处理位图，等特效结果写回后，再把像素逐行复制到 `m_pixelBuffer`。只跟踪录制流程时，理解这个顺序就够了。想追踪特效如何改动像素，可以用下面的小图验证。
 
 沿用 2 × 2 的 BGRA 小图，把左下角像素设为 `(240, 10, 5, 200)`。只启用一个特效，让蓝、绿、红三个分量各加 20。Alpha 特意设为 200，便于观察它是否会变化。
 
@@ -14,8 +14,6 @@
 ## 二、核心知识
 
 ### 1. 创建 `cv::Mat` 时，像素放在哪里？
-
-在 ENET 中，`BufferReader::Peek()` 返回内部缓冲区的可读起点，`ReadAll()` 则把字节复制到调用方的字符串。读 OpenCV 代码时，也要先分清哪些对象共享像素，哪些对象保存了副本。
 
 用 28 字节的数组 `raw` 模拟位图。首个像素前留出 4 字节，接下来两行各有 8 字节有效像素和 4 字节填充。前面预留的字节和行尾填充都设为 99。
 
@@ -58,11 +56,11 @@ m_effectManager->processPipeline(data + plane.StartIndex, w, h, plane.Stride);
 
 进入 `processPipeline()` 后，参数 `data` 已经对应 `raw.data() + 4`，无需再加一次 `StartIndex`。对这段内存的读写要在位图解锁前完成。若要保留独立副本，可以在解锁前调用 `clone()`。
 
-在单元 16 的 CPU 组实验中，回调先从 GPU 图面复制出位图。对这份位图的修改不会写回原来的 GPU 纹理。
+如果位图由 `CreateCopyFromSurfaceAsync()` 从 GPU 图面复制而来，特效修改的是位图副本，原纹理的像素保持不变。
 
 ### 2. 特效修改的是哪张图？
 
-回忆 ECloudAssistant 的视频编码流程。`av_image_fill_arrays()` 先描述数据地址和行距，`av_image_copy()` 把像素复制到输入帧，`sws_scale()` 再转换格式。CourseStudio 的回调会先让特效管理器处理位图，等结果写回后再逐行复制。
+沿用 ECloudAssistant 中区分“描述内存、转换格式、复制像素”的方法。这里先找出 `cv::Mat` 指向谁的内存，再判断哪次颜色转换会修改输入位图。
 
 在 [VideoEffectSystem.cpp](../../VFX/VideoEffectSystem.cpp) 的 `EffectManager::processPipeline()` 中找到 `hasActiveEffect`。每个注册的特效对应一个节点。没有节点启用时，管理器直接返回。下面摘出只启用对比度特效时的四个关键操作。
 
@@ -118,7 +116,7 @@ R      5 + 20 =  25
 
 文末脚本直接调用项目的 `EffectManager` 和 `ContrastEffect`。数组 `raw` 模拟锁定的位图，`packed` 模拟回调逐行复制得到的 `m_pixelBuffer`。无需摄像头、图片文件或人脸模型。
 
-先看选区实验，再比较三组特效输出。`during` 表示特效处理完工作图、管理器尚未写回的时刻。`after` 表示 `processPipeline()` 已返回。`calls` 是特效函数的调用次数。
+先预测关闭节点（`off`）和把亮度增量设为 0（`zero`）时，哪组会保留原来的 Alpha。再对照脚本输出。`during` 表示特效处理完工作图、管理器尚未写回的时刻。`after` 表示 `processPipeline()` 已返回。`calls` 是特效函数的调用次数。
 
 ```text
 roi rawR=77 cloneR=5 neighborR=30
@@ -160,7 +158,7 @@ All checks passed
 2. `raw[14]`，值为 99。省略行距时按每行 8 字节计算，`4 + 8 + 2 = 14` 落在第一行的填充区。
 3. 5。新图里的 R 是 25，原位图没有被写回，回调复制的仍是输入值。
 
-## 选读　离线实验脚本
+## 选读　比较三种特效设置下的像素值
 
 在 **CourseStudio 仓库根目录** 打开 x64 开发者 PowerShell，复制整个代码块运行。沿用单元 16 的 MSVC、CMake 3.25 或更高版本、Ninja、Qt 6 和 OpenCV 调试环境。脚本优先使用 `$qt`、`$opencv`，其次读取 `CMakeUserPresets.json` 中的 `local-dependencies` 预设，缺少路径时会提示输入。
 

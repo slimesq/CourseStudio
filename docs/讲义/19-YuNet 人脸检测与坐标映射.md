@@ -4,7 +4,7 @@
 
 ## 一、要解决什么问题
 
-单元 18 中，特效管理器把摄像头位图转换成 BGR 工作图。为了检测人脸，程序把这张**原图**缩放成 320 × 320 的**检测图**，交给 YuNet 人脸检测模型。特效要画在原图上，程序还得把检测出的坐标换算回去。
+摄像头特效要画在原始的 BGR 工作图上。为了检测人脸，程序先把这张图缩放到 320 × 320，交给 YuNet。检测器返回的坐标还要还原到原图。只想弄清这一步时，用下面的模拟数据就够了，无需模型或摄像头。
 
 先看一组模拟数据。原图为 1280 × 720。检测图中，人脸 B 的检测分数为 0.80，框的左上角在 `(65, 63)`，宽 40、高 60。右眼在 `(90, 80)`，左眼在 `(80, 80)`。
 
@@ -15,13 +15,13 @@
 
 ### 1. 怎样读懂一行检测结果？
 
-在 ENET 的 `RtmpChunk::ParseChunkHeader()` 中，你按字节读取消息头字段。这里也要先看字段的位置和单位。OpenCV 的 [FaceDetectorYN::detect()](https://docs.opencv.org/4.x/df/d20/classcv_1_1FaceDetectorYN.html) 把检测结果写入矩阵 `faces`，每行对应一张脸，包含 15 个浮点数。
+OpenCV 的 [FaceDetectorYN::detect()](https://docs.opencv.org/4.x/df/d20/classcv_1_1FaceDetectorYN.html) 把检测结果写入矩阵 `faces`。每行对应一张脸，包含 15 个浮点数。
 
 ```cpp
 float* data = faces.ptr<float>(i);
 ```
 
-`faces.ptr<float>(i)` 返回指向第 `i` 行首个元素的指针。行号和列号都从 0 开始。`data[4]` 跳过 4 个 `float`，读到这一行的第 5 个数，也就是右眼的横坐标。
+`faces.ptr<float>(i)` 指向第 `i` 行的起点。下标从 0 开始，`data[4]` 取的是右眼横坐标。
 
 | 列号 | 含义 | 人脸 B 的数据 |
 | --- | --- | --- |
@@ -97,7 +97,7 @@ float scaleY = (float)h / 320.0f;
 
 **为什么 `63 × 2.25 = 141.75`，表里却是 141？** [FaceTracker.h](../../VFX/FaceTracker.h) 中的 `FaceData::rect` 是整数矩形 `cv::Rect`。源码对左上角坐标、宽和高分别做乘法，再转成 `int`，向零截断小数部分。
 
-关键点用 `cv::Point2f` 保存，可以保留小数。前面的循环用 `i` 遍历候选人脸。选中 B 后，下面的循环用 `i` 遍历 B 的五个关键点，每次读取相邻的两个浮点数。
+关键点用 `cv::Point2f` 保存，可以保留小数。下面的 `i` 遍历选中人脸的五个关键点，每次读取一对坐标。
 
 ```cpp
 m_currentFace.landmarks.clear();
@@ -115,7 +115,7 @@ for (int i = 0; i < 5; i++)
 
 ### 1. 用模拟数据验证坐标换算和空结果处理
 
-文末脚本把 `FaceTracker.cpp` 中解析检测结果的代码提取到 `parse()`。前两次传入相同的 A、B、C 三行数据，只改变原图尺寸。第三次传入一张 0 行的结果表。三次共用同一个 `FaceData` 对象，无需模型或摄像头。
+脚本从 `FaceTracker.cpp` 提取结果解析代码，组成 `parse()`，不运行 YuNet。前两次都传入 A、B、C 三行数据，只把原图尺寸从 1280 × 720 改为 720 × 1280。第三次传入 0 行结果。三次共用一个 `FaceData`。先算出竖屏图的右眼坐标，再猜一猜，第三次调用后关键点数量会变成 0 吗？
 
 ```text
 wide hasFace=1 points=5 rect=(260,141,160,135) right=(360.00,180.00) left=(320.00,180.00)
@@ -134,7 +134,7 @@ All checks passed
 
 准备 OpenCV 官方的 [face_detection_yunet_2023mar.onnx](https://github.com/opencv/opencv_zoo/blob/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx) 和一张有清晰正脸的图片。运行文末的图片测试后，`detector` 行显示选中人脸在检测图上的坐标，`original` 行显示换算后的原图坐标。
 
-本机使用 OpenCV 附带的 400 × 400 版本的 `lena.jpg`，输出如下。
+本机使用 OpenCV 源码包中 `doc/js_tutorials/js_assets` 目录下的 `lena.jpg`，尺寸为 400 × 400。若用 `samples/data` 里的同名图片，先核对尺寸，下面的坐标可能不同。
 
 ```text
 detector row=0 rect=(124.424,120.488,102.003,131.205) right=(166.390,168.451) left=(208.239,169.628)
@@ -154,7 +154,9 @@ size=400x400 original hasFace=1 points=5 rect=(155,150,127,164) right=(207.99,21
 
 若第一个断点始终没有命中，先看 `processPipeline()` 中的 `shouldDetect`，再核对 `FaceTracker::detect()` 入口的 `m_modelLoaded` 和 `imgBGR`。`ENABLE_FACE` 为 0 时，程序仍可检测人脸，只是不会绘制调试用的框和关键点。
 
-**特效仍然显示，能证明这一帧检测成功吗？** 不能。连续检测成功时，管理器会隔帧检测。若已有有效缓存，随后连续 4 次读到 `hasFace=false`，管理器仍会把上次的 `lastValidFace` 交给特效。第 5 次才将缓存标为无效。
+**贴纸仍然显示，能证明这一帧检测成功吗？** 不能。只看一路摄像头连续处理的情况，稳定检测到人脸时，管理器会隔帧检测。已有有效缓存后，若连续读到 `hasFace=false`，前 4 次沿用缓存，第 5 次才把 `lastValidFace.hasFace` 设为 `false`。
+
+这里要区分两份数据。`FaceTracker` 的 `m_currentFace` 保存本实例的检测结果。`processPipeline()` 中的 `lastValidFace` 和 `missingCount` 则是函数内的 `static` 变量，多个管理器共用。多路摄像头交替处理时，不能按每一路单独推算漏检次数。
 
 ## 五、学习检验
 
@@ -170,7 +172,7 @@ size=400x400 original hasFace=1 points=5 rect=(155,150,127,164) right=(207.99,21
 2. 选 A。0.60 通过第二次分数检查。A 和 B 的面积都是 2400，B 的面积没有严格大于 A，无法替换它。
 3. 空输入时函数提前返回，保留上一次的 `true`。检测器正常返回 0 行时，函数执行到末尾，把 `hasFace` 设为 `false`。
 
-## 选读　离线实验脚本
+## 选读　用模拟数据和真实图片核对坐标
 
 在 **CourseStudio 仓库根目录** 打开 x64 开发者 PowerShell，复制整个代码块运行。沿用单元 18 的 MSVC、CMake 3.25 或更高版本、Ninja、Qt 6 和 OpenCV 调试环境。脚本优先使用 `$qt`、`$opencv`，其次读取 `CMakeUserPresets.json` 中的 `local-dependencies` 预设，缺少路径时会提示输入。
 

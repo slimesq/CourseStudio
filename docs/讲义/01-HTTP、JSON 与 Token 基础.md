@@ -11,30 +11,21 @@
 | A | `{"data":{"access_token":"DEMO"}}` |
 | B | `{"access_token":"DEMO"}` |
 
-在 ENET 和 ECloudAssistant 中，你根据连接和包头识别登录应答，再从 `LoginResult` 读取结果码。这里由 Qt 处理 HTTP 消息边界。你要找的是处理应答的分支，以及它从 JSON 的哪一层读取凭据。`DEMO` 是占位字符串，练习无需账号或后台服务。
+在 ENET 和 ECloudAssistant 中，登录应答由包头识别，结果码从 `LoginResult` 中读取。CourseStudio 把 HTTP 消息边界交给 Qt 处理。你可以用请求路径确定处理分支，按 JSON 层级找到凭据。`DEMO` 是占位字符串，练习无需账号或后台服务。
 
 ## 二、核心知识
 
-### 1. 怎样读一对 HTTP 请求和响应？
+### 1. 从一次 HTTP 交互中读出什么？
 
-账号密码登录时，客户端通过 HTTP POST 提交数据，双方用 JSON 组织正文。下面用 HTTP/1.1 的写法展示一对简化的请求和响应，省略了部分请求头和响应头，字段值均为示例。
+客户端用 HTTP 的 `POST` 方法把登录信息提交到指定路径。请求头 `Content-Type: application/json` 表明请求正文采用 JSON 格式。下表以响应 A 为例。
 
-```http
-POST /auth/login HTTP/1.1
-Host: example.com
-Content-Type: application/json
+| 信息 | 示例 | 在哪里用 |
+| --- | --- | --- |
+| 请求方法与路径 | `POST /auth/login` | `AuthService` 根据 URL 选择登录分支 |
+| 响应状态 | `HTTP/1.1 200 OK` | 表示 HTTP 层面的处理结果，代码另用 `reply->error()` 判断请求是否成功 |
+| 响应正文 | `{"data":{"access_token":"DEMO"}}` | 登录分支从 `data` 对象读取凭据 |
 
-{"tenantId":"...","clientId":"...","grantType":"password","username":"...","password":"..."}
-```
-
-```http
-HTTP/1.1 200 OK
-Content-Type: application/json
-
-{"data":{"access_token":"DEMO"}}
-```
-
-请求第一行给出方法和路径，响应第一行给出 HTTP 状态码。`Content-Type` 说明正文采用的格式，空行之后才是 JSON。读项目代码时，可以沿请求路径找到接收响应的分支，再用正文里的字段名定位具体判断。
+二进制协议按偏移和长度定位字段。JSON 用 `{}` 表示对象，用 `[]` 表示数组。读对象时按键名逐层查找，`data.access_token` 表示先取 `data` 对象，再取其中的 `access_token` 字符串。
 
 ### 2. 把一次登录拆成三个判断
 
@@ -44,23 +35,15 @@ Content-Type: application/json
 | 2. 响应结构符合要求吗？ | `response["data"]` | 当前分支要求根对象包含 `data`，且 `data` 也是对象 |
 | 3. 客户端接受登录结果了吗？ | `data` 内的 `access_token` | 读到非空字符串后，客户端更新内存中的凭据并发出 `loginSuccess` |
 
-HTTP 200 说明服务器在 HTTP 层成功处理了请求，无法单凭它判断登录结果。即使正文能解析为 JSON，也可能缺少接口要求的字段。读源码时，先找出**第一项没有通过的检查**。
-
-对照开头的 A 和 B。读二进制应答时，字段的位置由偏移和长度决定。读 JSON 对象时，要按键名逐层查找。这里的 `data.access_token` 表示先取 `data` 对象，再取其中的 `access_token` 字符串。
-
-```cpp
-QString token = response["data"].toObject().value("access_token").toString();
-```
-
-A 可以读到 `"DEMO"`。B 通过了第 1 项请求检查，但根对象缺少 `data`，未通过第 2 项结构检查。程序还会尝试直接读取顶层的 `access_token` 吗？
+HTTP 200 和能够解析的 JSON 都不足以确认登录成功。A 通过了三项检查。B 缺少 `data`，在第 2 项就失败了。接下来看源码，确认程序有没有机会再去读顶层的 `access_token`。
 
 ## 三、项目源码分析
 
 ### 1. 从点击登录到收到应答
 
-1. 在 [LoginWidget.cpp](../../UI/Login/LoginWidget.cpp) 的 `onLoginClicked()` 中看账号密码分支。输入检查失败会直接返回。通过检查后，窗口调用 `loginByPassword()`。
-2. [AuthService.cpp](../../Net/Http/AuthService.cpp) 中的 `loginByPassword()` 从 [ApiConfig.h](../../Net/Http/ApiConfig.h) 中的 `baseUrl()` 取得基础地址，拼接 `/auth/login`，把账号、密码、租户和客户端标识等字段放入 `QJsonObject`。本次 `grantType` 为 `"password"`。
-3. [HttpManager.cpp](../../Net/Http/HttpManager.cpp) 中的 `post()` 将 JSON 编码为 UTF-8 字节，用 HTTP POST 提交。Qt 返回一个 `QNetworkReply*`，`handleReply()` 为它连接 `finished` 回调。此时界面可以继续响应操作。
+1. [LoginWidget.cpp](../../UI/Login/LoginWidget.cpp) 的 `onLoginClicked()` 检查账号密码，输入有效时调用 `loginByPassword()`。
+2. [AuthService.cpp](../../Net/Http/AuthService.cpp) 从 [ApiConfig.h](../../Net/Http/ApiConfig.h) 取得基础地址，拼接 `/auth/login`，把账号、密码、租户和客户端标识等写入 JSON，`grantType` 设为 `"password"`。
+3. [HttpManager.cpp](../../Net/Http/HttpManager.cpp) 的 `post()` 提交 UTF-8 编码的 JSON。`handleReply()` 为返回的 `QNetworkReply` 连接 `finished` 回调。
 
 `finished` 表示请求结束，成功和失败都会触发。进入回调后，先看 `reply->error()`。下面是 Qt 未报告错误时执行的关键语句。
 
@@ -79,19 +62,19 @@ success = true;
 
 ### 2. 为什么第二个登录分支没有执行？
 
-`HttpManager` 发出 `apiResponse(originalUrl, success, responseObj, errorMsg)`。在 `AuthService` 的构造函数中，可以找到对应的信号连接。
+`HttpManager` 发出 `apiResponse(originalUrl, success, responseObj, errorMsg)`。查 `AuthService` 的构造函数，确认接收它的是 `onApiResponse()`。文件末尾的 `onHttpResponse()` 名称相近，却没有参与这次调用。
 
 ```cpp
-connect(HttpManager::instance(), &HttpManager::apiResponse, this, &AuthService::onApiResponse);
-```
-
-沿这条连接进入 `onApiResponse()`，搜索 `url.contains("/auth/login")`。这里有两个名称相近的槽函数，文件末尾的 `onHttpResponse()` 没有参与这次调用。
-
-```cpp
-// 省略分支内部实现，只看同一条条件链中的判断顺序。
+// 摘录同一条条件链中的两个登录分支，省略部分处理。
 else if (url.contains("/auth/login"))
 {
-    // 先检查 success，再检查 data 和其中的 access_token
+    if (!success) { emit loginFailed(errorMsg); return; }
+    if (response.contains("data") && response["data"].isObject())
+    {
+        QString token = response["data"].toObject().value("access_token").toString();
+        // 检查 token 是否为空
+    }
+    // 省略 data 不符合要求时的报错
 }
 else if (url.contains("/auth/login"))
 {
@@ -99,7 +82,7 @@ else if (url.contains("/auth/login"))
 }
 ```
 
-两处注释分别写着扫码登录和账号密码登录，判断条件却完全相同。账号密码请求也会先命中第一处。即使这个分支处理失败，程序也不会再试第二处。
+源码中两处注释分别写着扫码登录和账号密码登录，判断条件却完全相同。账号密码请求也会先命中第一处。即使这个分支处理失败，程序也不会再试第二处。
 
 因此 B 会提示 `Invalid login response`。如果把 `access_token` 放进 `data`，但值为空字符串，程序就会通过结构检查，在第 3 项提示 `Token is empty`。
 
@@ -115,18 +98,16 @@ Token 是服务端签发的访问凭据。以 A 为例，`AuthService` 读到 `D
 
 ## 四、实践验证
 
-先只看下表的前三列，预测每组输入会停在哪一步，再与后两列对照。文末的离线脚本一次运行十组样例，首轮只需核对以下四组。
+从 A 出发，分别改变字段层级、字符串内容和请求结果。先预测 B、E、I 各在哪一步失败，再对照输出。文末脚本共十组样例，首轮核对这四组即可。
 
 | 组别 | `success` | 响应正文 | 实验输出 | 判断依据 |
 | --- | --- | --- | --- | --- |
 | A | `true` | `{"data":{"access_token":"DEMO"}}` | `loginSuccess` | 三项都通过 |
 | B | `true` | `{"access_token":"DEMO"}` | `Invalid login response` | 第 2 项，缺少 `data` |
 | E | `true` | `{"data":{"access_token":""}}` | `Token is empty` | 第 3 项，字符串为空 |
-| I | `false` | `{"msg":"request failed"}` | `loginFailed(errorMsg)` | 第 1 项，直接报告请求失败 |
+| I | `false` | `{"data":{"access_token":"DEMO"}}` | `loginFailed(errorMsg)` | 第 1 项，直接报告请求失败 |
 
-比较 A 和 B，只有字段层级变了。比较 A 和 E，只有字符串内容变了。I 在第一步就停止了，正文里的 `msg` 可以影响错误提示，无法改变登录结果。
-
-脚本使用 Qt 解析给定的正文，由 `result()` 模拟项目中的三个判断。`success` 是预设输入，实验不会发出网络请求。输出里的 `root` 表示顶层类型，`data` 一列中的 `missing` 表示缺少这个键，`other` 表示值的类型不符合要求。
+I 故意保留了 A 的有效正文。只要 `success` 为 `false`，登录分支就会直接报告失败。脚本用 Qt 解析正文，用 `result()` 模拟三项检查，`success` 由样例指定，不发网络请求。输出中 `root` 是顶层类型，`data` 列中的 `missing` 表示缺少这个键，`other` 表示值的类型不符。
 
 ## 五、学习检验
 
@@ -140,7 +121,7 @@ Token 是服务端签发的访问凭据。以 A 为例，`AuthService` 读到 `D
 2. 前两项已通过。查看 `data` 里 `access_token` 的原始值，区分字段缺失、类型不对和空字符串。对数字 `123` 调用 `toString()` 会得到空字符串，仍会触发这条提示。
 3. 先确认 `AuthService` 发出了 `loginSuccess`，再看登录窗口是否已发出 `loginCompleted`。这两个信号之间还有资料查询等异步操作。
 
-## 选读　离线实验脚本
+## 选读　用十组响应检查 Token 解析
 
 在 **x64 开发者 PowerShell** 中复制整个代码块运行。脚本使用 Qt 6 MSVC x64 套件的 Debug 版 Qt Core。它先读取上一单元的 `$qt`，再尝试 `QTDIR`，都未设置时会提示输入套件根目录。编译产物位于系统临时目录，结束后恢复终端的 `PATH`。
 
@@ -189,7 +170,7 @@ int main()
     check("F", true,  R"({"data":[]})");
     check("G", true,  R"([])");
     check("H", true,  "<html>unavailable</html>");
-    check("I", false, R"({"msg":"request failed"})");
+    check("I", false, R"({"data":{"access_token":"DEMO"}})");
     check("J", true,  R"({"msg":"request failed"})");
 }
 '@ | Set-Content -LiteralPath "$lab/demo.cpp" -Encoding UTF8

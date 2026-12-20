@@ -8,7 +8,7 @@
 
 **同样从 A 切到 B，为什么编辑窗口能沿用原来的采集会话，直播窗口却可能重新启动采集？**
 
-先用单元 04 学过的活跃计数比较两种切换顺序，再跟踪采集会话从启动到关闭的过程。读到 `WGC Session Started` 这条日志时，想一想还要检查什么才能确认已经取到首帧。
+先推算两种切换顺序下，窗口源的活跃计数会不会降为 0。再找出能证明首帧已到达的那行代码。
 
 ## 二、核心知识
 
@@ -48,7 +48,7 @@ m_framePool                   采集帧池
 
 ### 1. 切换场景时，活跃计数有没有归零？
 
-[Scene.cpp](../../UI/Screen/Scene.cpp) 在激活场景时对每个图层的源调用 `retain()`，停用时调用 `release()`。在 [ISource.h](../../Model/ISource.h) 中，只有计数从 **0 变为 1** 时，`retain()` 才调用 `start()`。计数从 **1 变为 0** 时，`release()` 调用 `stop()`。
+[Scene.cpp](../../UI/Screen/Scene.cpp) 激活场景时对每个图层的源调用 `retain()`，停用时调用 `release()`。[ISource.h](../../Model/ISource.h) 的活跃计数从 **0 变为 1** 时尝试启动采集，从 **1 变为 0** 时停止采集。即使活跃计数归零，只要还有 `shared_ptr` 持有这个源，源对象就可以继续存在。
 
 假设只有 A 和 B 使用这个窗口源，切换前只有 A 处于激活状态，窗口始终有效，每次启动都成功。
 
@@ -88,7 +88,7 @@ m_isCapturing = true;
 ```
 
 - **创建帧池。** 像素格式是 BGRA，`2` 表示有两个缓冲区。使用 [CreateFreeThreaded()](https://learn.microsoft.com/zh-cn/uwp/api/windows.graphics.capture.direct3d11captureframepool.createfreethreaded?view=winrt-26100) 时，帧池在自己的工作线程上触发 `FrameArrived`。
-- **注册回调。** 和 ENET 的 `SetReadCallback()` 一样，注册时只指定事件发生后要执行的函数。这里的 `this` 指向当前窗口源。
+- **注册回调。** `this` 指向当前窗口源。帧池通知到达时，工作线程调用这个源的 `onFrameArrived()`。
 - **启动会话。** `StartCapture()` 正常返回后，程序把 `m_isCapturing` 设为 `true`，随后打印启动日志。启动代码没有等待首帧。
 
 接着看 `onFrameArrived()` 的开头。参数 `sender` 就是发出通知的帧池。
@@ -115,7 +115,7 @@ if (!frame)
 
 文末脚本只采集自己创建的测试窗口，不保存画面。它用 `retain()` 和 `release()` 模拟两种场景切换顺序，实际运行项目的 WGC 采集代码，无需启动编辑器或连接直播服务。
 
-三组实验各自从零计数。`starts`、`sessionClosed`、`poolClosed` 分别统计 `StartCapture()`、会话 `Close()` 和帧池 `Close()` 正常返回的次数。先比较 `editor` 和 `live` 切到 B 后的计数，再往前找出差异从哪一步开始。以下是本机输出，已省略编译和项目日志。
+三组实验分别计数。先预测两组切到 B 时，`StartCapture()` 成功返回了几次（`starts`），会话和帧池各关闭了几次（`sessionClosed`、`poolClosed`）。再对照下面的本机输出，找出两组计数从哪一步开始不同。
 
 ```text
 editor A    starts=1 sessionClosed=0 poolClosed=0
@@ -148,7 +148,7 @@ All checks passed
 2. 第一次没有进入失效句柄分支，先查启动错误日志。例如设备为空时，`start()` 会提前返回。第二次已进入回调，但等待期间始终没有取得非空帧。检查 `TryGetNextFrame()` 是否一直返回空帧或抛出异常。
 3. 直播窗口先停用 A，计数归零。激活 B 时，计数从 0 变成 1，再次调用 `start()`。编辑窗口先激活 B，计数从 1 变成 2，跳过了重试。
 
-## 选读　离线实验脚本
+## 选读　用测试窗口验证采集会话的启停
 
 在 **CourseStudio 仓库根目录** 打开 x64 开发者 PowerShell，复制整个代码块运行。需要支持 [CreateForWindow()](https://learn.microsoft.com/zh-cn/windows/win32/api/windows.graphics.capture.interop/nf-windows-graphics-capture-interop-igraphicscaptureiteminterop-createforwindow) 的 Windows 10 1903 或更高版本、Windows SDK、D3D11 硬件设备、CMake 3.25 或更高版本、Ninja 和 Qt 6 MSVC x64 的 Core、Gui、Concurrent 调试库。脚本优先使用 `$qt`，其次读取 `QTDIR`，都未设置时会提示输入 Qt 套件根目录。
 

@@ -47,11 +47,7 @@ Qt 用整数 `0xAARRGGBB` 表示这个像素。将上表的分量换成十六进
 
 Qt 的 `bytesPerLine()` 和 D3D11 映射结果中的 `RowPitch` 都以字节为单位表示行距。图片上传时，`getTexture()` 把 `m_imageBuffer.bytesPerLine()` 传给 `SysMemPitch`。从纹理读回时，要用本次映射返回的 `RowPitch`。
 
-回到预览图中的 M 点 `(400, 180)`。从图像起点跨过 180 行，再跳过这一行的 400 个 BGRA 像素，最后向后移 2 字节，就找到了红色分量。
-
-```text
-M 点红色分量的字节偏移 = 180 × RowPitch + 400 × 4 + 2
-```
+回到 M 点 `(400, 180)`，红色分量的字节偏移为 `180 × RowPitch + 400 × 4 + 2`。要是把 `1280 × 4` 直接代入 `RowPitch`，就假设了每行末尾都没有填充。
 
 ## 三、项目源码分析
 
@@ -68,7 +64,7 @@ for (int i = 0; i < h; ++i)
 }
 ```
 
-`memcpy` 的三个参数依次是目标地址、源地址和复制字节数。源图像每行跨 12 字节，目标图像紧密排列，每行只跨 8 字节。
+这和 ECloudAssistant 按 `linesize` 读取视频帧的思路相同。源地址按实际行距前进，目标地址按每行有效字节数前进。这里两者分别是 12 和 8。
 
 | 行号 | 从源缓冲区读取 | 写入目标缓冲区 | 复制长度 |
 | ---: | --- | --- | ---: |
@@ -91,18 +87,16 @@ emit frameReady(deepCopy);
 
 第一行把行距交给 Qt，Qt 就知道每行从哪里开始。此时 `img` 借用映射内存。回调返回后，`mapRead()` 调用 `Unmap()`，本次借用到此结束。
 
-在 [ScreenWindow.cpp](../../UI/Screen/ScreenWindow.cpp) 中，`SceneCompositor` 是窗口的子对象，两个对象都属于界面线程。**实际执行 `emit frameReady(deepCopy)` 的是渲染线程。** 它在 `renderLoop()` 中调用 `downloadPreview()`，并在映射回调里发出信号。
-
-编辑器用 `Qt::QueuedConnection` 接收这个信号。和单元 02 的排队连接一样，接收回调要等事件循环处理。渲染线程发出信号后可以继续执行，等界面线程处理这一帧时，映射可能已经解除。
+在 [ScreenWindow.cpp](../../UI/Screen/ScreenWindow.cpp) 中，`SceneCompositor` 和窗口对象都属于界面线程，实际执行 `emit` 的却是调用 `downloadPreview()` 的渲染线程。编辑器用 `Qt::QueuedConnection` 接收信号。界面线程等到事件循环处理这一帧时，渲染线程可能已经调用了 `Unmap()`。
 
 - `QImage alias = img;` 让两份图像暂时共享像素。只把这样的副本放进队列，仍依赖原来的映射地址。
 - `QImage deepCopy = img.copy();` 在映射有效期间复制像素。即使界面稍后才处理信号，也能读到这一帧。
 
 ### 3. 持有纹理引用能保住这帧像素吗？
 
-在 ENET 中，复制待发送的字节和共享发送缓冲区有不同的效果。读 [SceneCompositor.h](../../Core/SceneCompositor.h) 中的 `ComPtr<ID3D11Texture2D>` 时，也要分清共享对象和复制数据。
+ENET 的发送队列可以通过智能指针延长缓冲区的生命周期。读 [SceneCompositor.h](../../Core/SceneCompositor.h) 中的 `ComPtr<ID3D11Texture2D>` 时，要分清**纹理对象的生命周期**和**映射地址的有效期**。
 
-COM 是 Windows 的组件对象模型。这里的 `ID3D11Texture2D` 是操作二维纹理的接口，`ComPtr` 帮你管理接口引用。`AddRef()` 增加一份引用，`Release()` 归还一份。假设 `first` 已持有纹理，依次执行下面三行。
+COM 是 Windows 的组件对象模型。这里的 `ID3D11Texture2D` 是操作二维纹理的接口，`ComPtr` 管理接口引用。`AddRef()` 增加一份引用，`Release()` 归还一份。假设 `first` 已持有纹理，依次执行下面三行。
 
 ```cpp
 ID3D11Texture2D* borrowed = first.Get();
@@ -123,7 +117,7 @@ first.Reset();
 
 ## 四、实践验证
 
-运行文末的离线脚本。它把同一组像素分别按 12 字节和 16 字节的行距放入源数组 `src`。先看正常情况下四个变量怎样取得像素。
+文末脚本用 CPU 数组 `src` 模拟映射内存，把同一组像素分别按 12 和 16 字节的行距摆放。目标字节存放在真实的 COM 对象 `ID3DBlob` 中。实验无需 D3D11 设备，也不会执行纹理映射。
 
 | 变量 | 像素来自哪里 |
 | --- | --- |
@@ -132,7 +126,7 @@ first.Reset();
 | `saved` | 通过 `view.copy()` 保存的独立图像 |
 | `dst` | 指向逐行复制后的像素缓冲区，各行紧密排列，行尾没有填充 |
 
-脚本把 `src` 中左下角像素的红色分量从 31 改成 77。先预测哪些值会跟着变，再对照输出。
+脚本把 `src` 中左下角像素的红色分量从 31 改成 77。先预测四个变量中哪些会跟着变，再对照输出。若把 `view.copy()` 换成普通复制，预测结果会怎样变化？
 
 | 操作 | 要观察的结果 | 原因 |
 | --- | --- | --- |
@@ -142,8 +136,6 @@ first.Reset();
 | 改写源数组 | `view=77 alias=77 saved=31 dst[10]=31` | `view` 和 `alias` 读到新值，`saved` 和 `dst` 保留复制时的值 |
 
 脚本最后故意引入两种错误。`WrongPitch` 把源行距误写成 8，导致 `dst[10]=99`。`ShallowCopy` 把 `view.copy()` 换成普通复制，导致 `saved=77`。只有正常结果正确、两种错误也都被检出时，才会打印 `All checks passed`。
-
-实验使用真实的 COM 对象 `ID3DBlob` 存放目标字节，用 CPU 数组模拟映射内存。它能验证行距、图像复制和引用管理，没有创建 D3D11 设备或执行实际的纹理映射。
 
 ## 五、学习检验
 
@@ -157,7 +149,7 @@ first.Reset();
 2. 不能。保留引用不会延长映射时间，也不会阻止下一帧覆盖纹理。要在回调返回前复制像素，再发送独立图像。
 3. 看创建时的引用交给了谁。调用方直接接收新引用时已经持有它。若局部智能指针仍持有原引用，只用 `Get()` 写出地址，就要为调用方另取一份引用。
 
-## 选读　离线实验脚本
+## 选读　用两种行距验证像素偏移和内存共享
 
 打开 **x64 开发者 PowerShell**，复制下面的完整脚本运行。需要 MSVC、Windows SDK 和 Qt 6 MSVC x64 套件的 Core、Gui 调试库。脚本优先使用 `$qt`，其次读取 `QTDIR`，都未设置时再提示输入套件根目录。源文件和编译产物放在新建的临时目录里。
 

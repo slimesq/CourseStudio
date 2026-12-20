@@ -15,9 +15,7 @@
 
 ### 1. 两路音源和双声道有什么区别？
 
-麦克风和系统声音是**两路音源**。本例中，每路都有左右两个声道，采样值按 ECloudAssistant 中的交错方式排列为 `L0, R0, L1, R1, …`。
-
-对一路音源来说，同一时刻各声道的采样值合起来就是一个**采样帧**。例如 `L0` 和 `R0` 组成第一帧，`L1` 和 `R1` 组成第二帧。
+麦克风和系统声音是**两路音源**，每路都可以有自己的左右声道。沿用 ECloudAssistant 中的交错排列 `L0, R0, L1, R1, …`。同一时刻的 `L0` 和 `R0` 合起来是一个**采样帧**。
 
 | 本例要计算的量 | 算法 | 结果 |
 | --- | --- | ---: |
@@ -30,7 +28,7 @@
 
 ### 2. 两个采集器怎样选择设备？
 
-ECloudAssistant 采集系统声音时会请求 16 位 PCM。CourseStudio 的 `startAudioMonitoring()` 启动两个 `WasapiCapturer`，各自在采集线程里调用 `initCapture()`。
+ECloudAssistant 采集系统声音时请求 16 位 PCM。CourseStudio 的 `startAudioMonitoring()` 启动两个 `WasapiCapturer`。它们各自在采集线程里调用 `initCapture()`，从所选设备读取格式。
 
 | 采集器 | `setDevice()` 指定的类型 | 端点类型 | 采集内容 |
 | --- | --- | --- | --- |
@@ -39,15 +37,13 @@ ECloudAssistant 采集系统声音时会请求 16 位 PCM。CourseStudio 的 `st
 
 两次 `setDevice()` 都传入空 ID，使用相应的默认设备。系统声音这一路还设置 `AUDCLNT_STREAMFLAGS_LOOPBACK`，通过[回环采集](https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording)读取送往该播放设备的声音。
 
-两路都用 WASAPI 共享模式，各自通过 `GetMixFormat()` 取得混音格式。查看两份 `m_mixFormat`，就能核对实际采样率、声道数和采样格式是否相同。
+两路都用 WASAPI 共享模式。开头的 48 kHz、双声道是算例的假设。调试自己的设备时，分别在两次 `GetMixFormat()` 成功后查看 `m_mixFormat`，核对采样率、声道数和采样格式。
 
 ## 三、项目源码分析
 
 ### 1. 为什么麦克风数据的字节数翻倍了？
 
-在 `WasapiCapturer::run()` 中，`GetNextPacketSize()` 先检查有没有包。[GetBuffer()](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer) 的返回值 `HRESULT` 表示调用结果。本包有多少个采样帧，要看它写入的输出参数 `numFramesAvailable`。
-
-本例的 960 是一包 20 毫秒音频的采样帧数。ECloudAssistant 示例中的 1024 是 AAC 编码器每次读取的采样帧数。设备无须按 1024 帧分包。
+在 `WasapiCapturer::run()` 中，`GetNextPacketSize()` 先检查有没有包。调用 [GetBuffer()](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer) 成功后，`numFramesAvailable` 给出本包的采样帧数。本例是 960 帧。ECloudAssistant 中 AAC 编码器每次读取 1024 帧，采集设备可以按自己的节奏分包。
 
 先看**输入**。PCM 的 [nBlockAlign](https://learn.microsoft.com/en-us/windows/win32/api/mmreg/ns-mmreg-waveformatex) 表示一个采样帧的字节数，已经包含所有声道。麦克风输入占 `numFramesAvailable × nBlockAlign = 960 × 4 = 3840` 字节。
 
@@ -113,7 +109,7 @@ forwardAudio(m_sysCapturer, AUDIO_SOURCE_SYSTEM);
 2. [FFmpegRecorder.cpp](../../Record/FFmpegRecorder.cpp) 中的 `pushAudioData()` 检查录制状态，再调用 `m_audioDSP->pushData()`。
 3. [FFmpegModules.h](../../Record/FFmpegModules.h) 中的 `AudioDSP::pushData()` 为已启用的音源计算输入采样帧数 `inSamples`。
 
-在仓库根目录打开 PowerShell，运行下面的命令。把两处 `forwardAudio()` 和音源常量配对，再对照 `bytesNeeded` 和 `inSamples` 验算。
+假设断点停在 `pushData()`，此时 `data.size()` 为 7680，`inChannels` 为 2，采样率为 48000。能算出时长吗？能确定音源吗？在仓库根目录运行下面的命令，分别找出这两个判断的依据。
 
 ```powershell
 git grep -n -E 'int bytesNeeded =|int inSamples =|forwardAudio\(m_|constexpr int AUDIO_SOURCE_' -- '*.cpp' '*.h'
@@ -125,11 +121,11 @@ git grep -n -E 'int bytesNeeded =|int inSamples =|forwardAudio\(m_|constexpr int
 时长                = 960 ÷ 48000 秒 = 20 毫秒
 ```
 
-这里能反推时长，因为每个 Float32 采样值固定占 4 字节。ENET 的 `RtmpConnection::HandleAudio()` 处理 AAC 时，消息体里是编码后的数据，不能套用这个公式。
+知道采样率和声道数后，可以从 Float32 的字节数反推时长。两路转换后的参数相同，要区分音源还得看 `sourceId`。换成 RTMP 中的 AAC 压缩包，就不能再用这个公式算时长了。
 
 ### 2. 给同一包麦克风数据加上静音标记
 
-文末脚本生成两包输入，每包的 960 帧都与该包的第一帧相同。第三次沿用第一包的输入，只加上 `AUDCLNT_BUFFERFLAGS_SILENT`。先预测哪些值会变，再看实验结果。
+文末脚本用合成数据验证格式转换和信号绑定，运行到测试回调就结束。前两包各有 960 帧，第三包沿用第一包，只加上 `AUDCLNT_BUFFERFLAGS_SILENT`。先判断静音时会收到空包，还是一整包值为 0 的采样。
 
 | 输入 | 输入字节数 | `sourceId` | 输出字节数 | 输出的第一对采样值 |
 | --- | ---: | ---: | ---: | --- |
